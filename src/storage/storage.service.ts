@@ -387,22 +387,42 @@ export class StorageService implements OnModuleInit {
   ): Promise<string> {
     const ttl = Math.max(1, expiresInSeconds ?? this.getBucketTtl(bucket));
     const { id: bucketId, name: bucketName } = this.getBucketConfig(bucket);
+    let lastError: unknown;
 
-    const { data } = await this.b2.getDownloadAuthorization({
-      bucketId,
-      fileNamePrefix: fileName,
-      validDurationInSeconds: ttl,
-      ...(contentDisposition
-        ? { b2ContentDisposition: contentDisposition }
-        : {}),
-    });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { data } = await this.b2.getDownloadAuthorization({
+          bucketId,
+          fileNamePrefix: fileName,
+          validDurationInSeconds: ttl,
+          ...(contentDisposition
+            ? { b2ContentDisposition: contentDisposition }
+            : {}),
+        });
 
-    const base = `${this.downloadUrl}/file/${bucketName}/${this.encodePath(
-      fileName,
-    )}?Authorization=${data.authorizationToken}`;
-    return contentDisposition
-      ? `${base}&b2ContentDisposition=${encodeURIComponent(contentDisposition)}`
-      : base;
+        const base = `${this.downloadUrl}/file/${bucketName}/${this.encodePath(
+          fileName,
+        )}?Authorization=${data.authorizationToken}`;
+        return contentDisposition
+          ? `${base}&b2ContentDisposition=${encodeURIComponent(contentDisposition)}`
+          : base;
+      } catch (err: unknown) {
+        lastError = err;
+        const status =
+          (err as { response?: { status?: number } }).response?.status ??
+          (err as { status?: number }).status;
+        if (attempt === 0 && (status === 401 || status === 503)) {
+          if (status === 401) await this.authorize();
+          continue;
+        }
+        break;
+      }
+    }
+
+    const msg = (lastError as { message?: string })?.message ?? String(lastError);
+    throw new InternalServerErrorException(
+      `B2 getDownloadUrl failed for "${fileName}": ${msg}`,
+    );
   }
 
   /**
