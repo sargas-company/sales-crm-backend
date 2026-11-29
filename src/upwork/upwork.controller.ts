@@ -36,6 +36,16 @@ import {
   CreateUpworkKeywordDto,
   UpdateUpworkKeywordDto,
 } from './dto/upwork-keyword.dto';
+import {
+  CreateUpworkClientProfileDto,
+  UpdateUpworkClientProfileDto,
+} from './dto/upwork-client-profile.dto';
+import {
+  BulkUpworkPositionsDto,
+  CreateUpworkPositionDto,
+  ListUpworkPositionsDto,
+  UpdateUpworkPositionDto,
+} from './dto/upwork-position.dto';
 
 import { UpworkProfileService } from './upwork-profile.service';
 import { UpworkChangeLogService } from './upwork-change-log.service';
@@ -43,6 +53,8 @@ import { UpworkMetricsService } from './upwork-metrics.service';
 import { UpworkKeywordService } from './upwork-keyword.service';
 import { UpworkRemindersService } from './upwork-reminders.service';
 import { UpworkAnalyticsService } from './upwork-analytics.service';
+import { UpworkClientProfileService } from './upwork-client-profile.service';
+import { UpworkPositionService } from './upwork-position.service';
 
 type ReqWithUser = { user: { id: string } };
 
@@ -58,6 +70,8 @@ export class UpworkController {
     private readonly keywords: UpworkKeywordService,
     private readonly reminders: UpworkRemindersService,
     private readonly analytics: UpworkAnalyticsService,
+    private readonly clientProfiles: UpworkClientProfileService,
+    private readonly positions: UpworkPositionService,
   ) {}
 
   /* ── Profiles ──────────────────────────────────────────────────── */
@@ -233,5 +247,97 @@ export class UpworkController {
     @Query('to') to?: string,
   ) {
     return this.analytics.summary({ profileId, from, to });
+  }
+
+  /* ── Client profiles ──────────────────────────────────────────── */
+
+  @Get('client-profiles')
+  @RequirePermission('upwork:view')
+  listClientProfiles() {
+    return this.clientProfiles.list();
+  }
+
+  @Get('client-profiles/:id')
+  @RequirePermission('upwork:view')
+  getClientProfile(@Param('id') id: string) {
+    return this.clientProfiles.findOne(id);
+  }
+
+  @Post('client-profiles')
+  @RequirePermission('upwork:create')
+  @HttpCode(HttpStatus.CREATED)
+  createClientProfile(
+    @Body() dto: CreateUpworkClientProfileDto,
+    @Req() req: ReqWithUser,
+  ) {
+    return this.clientProfiles.create(dto, req.user.id);
+  }
+
+  @Patch('client-profiles/:id')
+  @RequirePermission('upwork:update')
+  updateClientProfile(
+    @Param('id') id: string,
+    @Body() dto: UpdateUpworkClientProfileDto,
+    @Req() req: ReqWithUser,
+  ) {
+    return this.clientProfiles.update(id, dto, req.user.id);
+  }
+
+  @Delete('client-profiles/:id')
+  @RequirePermission('upwork:delete')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  removeClientProfile(@Param('id') id: string, @Req() req: ReqWithUser) {
+    return this.clientProfiles.remove(id, req.user.id);
+  }
+
+  /* ── Positions (daily rank tracking) ───────────────────────────── */
+
+  @Get('positions')
+  @RequirePermission('upwork:view')
+  listPositions(@Query() query: ListUpworkPositionsDto) {
+    return this.positions.list(query);
+  }
+
+  @Get('positions/:id')
+  @RequirePermission('upwork:view')
+  getPosition(@Param('id') id: string) {
+    return this.positions.findOne(id);
+  }
+
+  @Post('positions')
+  @RequirePermission('upwork:create')
+  @HttpCode(HttpStatus.CREATED)
+  createPosition(
+    @Body() dto: CreateUpworkPositionDto,
+    @Req() req: ReqWithUser,
+  ) {
+    return this.positions.create(dto, req.user.id);
+  }
+
+  @Post('positions/bulk')
+  @RequirePermission('upwork:create')
+  @HttpCode(HttpStatus.CREATED)
+  bulkUpsertPositions(
+    @Body() dto: BulkUpworkPositionsDto,
+    @Req() req: ReqWithUser,
+  ) {
+    return this.positions.bulkUpsert(dto, req.user.id);
+  }
+
+  @Patch('positions/:id')
+  @RequirePermission('upwork:update')
+  updatePosition(
+    @Param('id') id: string,
+    @Body() dto: UpdateUpworkPositionDto,
+    @Req() req: ReqWithUser,
+  ) {
+    return this.positions.update(id, dto, req.user.id);
+  }
+
+  @Delete('positions/:id')
+  @RequirePermission('upwork:delete')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  removePosition(@Param('id') id: string, @Req() req: ReqWithUser) {
+    return this.positions.remove(id, req.user.id);
   }
 }

@@ -2275,6 +2275,7 @@ model UpworkProfile {
   changeLogEntries UpworkChangeLog[]
   snapshots        UpworkMetricsSnapshot[]
   keywords         UpworkKeyword[]
+  positionEntries  UpworkPosition[]
 
   @@index([active])
   @@index([tier])
@@ -2300,7 +2301,8 @@ model UpworkKeyword {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  positions UpworkMetricsSnapshotPosition[]
+  positions          UpworkMetricsSnapshotPosition[]
+  dailyPositions     UpworkPosition[]
 
   @@unique([profileId, text])
   @@index([profileId, isActive])
@@ -2353,5 +2355,53 @@ model UpworkMetricsSnapshotPosition {
   position   Int
 
   @@unique([snapshotId, keywordId])
+  @@index([keywordId])
+}
+
+/* Upwork-side client account used to run Talent Search from. Not
+ * the CRM `Client` entity — this is a separate directory used only
+ * as a label when recording daily rank checks. Shape mirrors
+ * UpworkProfile: firstName required, lastName optional. `country`
+ * is stored as a free-text country name (matches the JobPost
+ * convention) so the list cell can resolve a flag by iso2 lookup
+ * via `utils/location#COUNTRIES` without an extra translation
+ * table. */
+model UpworkClientProfile {
+  id        String   @id @default(uuid())
+  firstName String
+  lastName  String?
+  country   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  positions UpworkPosition[]
+
+  @@index([firstName])
+  @@index([country])
+}
+
+/* Daily position-tracking entry. One row = one of our developer
+ * profiles, searched for from one client account with one keyword,
+ * on one day, at one position. Independent of UpworkMetricsSnapshot
+ * (weekly, also keyword-backed) — no reminders, no analytics
+ * coupling. `keywordId` must reference a UpworkKeyword that belongs
+ * to the same developer profile; enforced at the service level. */
+model UpworkPosition {
+  id                 String              @id @default(uuid())
+  date               DateTime
+  developerProfileId String
+  developerProfile   UpworkProfile       @relation(fields: [developerProfileId], references: [id], onDelete: Cascade)
+  clientProfileId    String
+  clientProfile      UpworkClientProfile @relation(fields: [clientProfileId], references: [id], onDelete: Restrict)
+  keywordId          String
+  keyword            UpworkKeyword       @relation(fields: [keywordId], references: [id], onDelete: Restrict)
+  position           Int
+  createdAt          DateTime            @default(now())
+  updatedAt          DateTime            @updatedAt
+
+  @@unique([date, developerProfileId, clientProfileId, keywordId])
+  @@index([date])
+  @@index([developerProfileId, date])
+  @@index([clientProfileId, date])
   @@index([keywordId])
 }
