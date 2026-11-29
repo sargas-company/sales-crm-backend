@@ -167,21 +167,43 @@ export class FinanceAnalyticsService {
     today.setUTCHours(0, 0, 0, 0);
     const year = query.year ?? today.getUTCFullYear();
 
+    /* Fetch fiscal months first — resolveRange needs them to turn
+     * preset scopes (`thisYear` / `thisMonth` / `last3Months`) into
+     * concrete fiscalMonth IDs. That lets the query filter by
+     * fiscal membership instead of calendar-date overlap, which is
+     * the fix for the year-end straddle-week bug: a fiscal week
+     * that fiscally belongs to Dec 2026 but physically spans
+     * 4-10 Jan 2027 used to be silently dropped when the query
+     * clamped weeks to `2026-01-01..2026-12-31`. */
+    const fiscalMonths = await this.prisma.fiscalMonth.findMany({
+      where: { year },
+      orderBy: { sequenceInYear: 'asc' },
+      select: {
+        id: true,
+        label: true,
+        sequenceInYear: true,
+        startDate: true,
+        endDate: true,
+      },
+    });
+
+    const currentMonth = fiscalMonths.find(
+      (m) => m.startDate <= today && m.endDate >= today,
+    );
+    const currentMonthIdx = currentMonth ? currentMonth.sequenceInYear - 1 : -1;
+    const prevMonth = currentMonthIdx > 0 ? fiscalMonths[currentMonthIdx - 1] : null;
+
     // Resolve the range for by-project / by-client / pipeline.
-    const range = this.resolveRange(query, today, year);
+    const range = this.resolveRange(query, today, year, fiscalMonths, currentMonth);
 
-    // Fetch all money-status entries for the selected year (used for monthly
-    // history + snapshot deltas). Small dataset — one query, all math in JS.
-    const yearStart = new Date(Date.UTC(year, 0, 1));
-    const yearEnd = new Date(Date.UTC(year, 11, 31));
-
+    /* Year-wide entries — anchored to the fiscal year, not the
+     * calendar year. All fiscal weeks whose `fiscalMonth.year`
+     * equals the requested year get included, including straddle
+     * weeks that physically land in Jan of next calendar year. */
     const yearEntries = await this.prisma.weeklyEntry.findMany({
       where: {
         status: { in: MONEY_STATUSES },
-        fiscalWeek: {
-          startDate: { lte: yearEnd },
-          endDate: { gte: yearStart },
-        },
+        fiscalWeek: { fiscalMonth: { year } },
         ...(query.projectId ? { projectId: query.projectId } : {}),
         ...(query.clientId
           ? {
@@ -213,16 +235,20 @@ export class FinanceAnalyticsService {
       },
     });
 
-    // Fetch entries limited to the by-project / by-client range (usually
-    // a subset of yearEntries — do a separate query since range may go
-    // beyond the year for "custom").
+    /* Range entries — for by-project / by-client / pipeline. Preset
+     * scopes drive it by fiscalMonth membership so straddle weeks
+     * are preserved. Custom date ranges keep the raw week-overlap
+     * semantics so user-typed narrow windows stay narrow. */
+    const rangeFiscalFilter = range.fiscalMonthIds !== null
+      ? { fiscalMonthId: { in: range.fiscalMonthIds } }
+      : {
+          ...(range.fromDate ? { endDate: { gte: range.fromDate } } : {}),
+          ...(range.toDate ? { startDate: { lte: range.toDate } } : {}),
+        };
     const rangeEntries = await this.prisma.weeklyEntry.findMany({
       where: {
         status: { in: MONEY_STATUSES },
-        fiscalWeek: {
-          ...(range.fromDate ? { endDate: { gte: range.fromDate } } : {}),
-          ...(range.toDate ? { startDate: { lte: range.toDate } } : {}),
-        },
+        fiscalWeek: rangeFiscalFilter,
         ...(query.projectId ? { projectId: query.projectId } : {}),
         ...(query.clientId
           ? {
@@ -249,24 +275,6 @@ export class FinanceAnalyticsService {
         },
       },
     });
-
-    const fiscalMonths = await this.prisma.fiscalMonth.findMany({
-      where: { year },
-      orderBy: { sequenceInYear: 'asc' },
-      select: {
-        id: true,
-        label: true,
-        sequenceInYear: true,
-        startDate: true,
-        endDate: true,
-      },
-    });
-
-    const currentMonth = fiscalMonths.find(
-      (m) => m.startDate <= today && m.endDate >= today,
-    );
-    const currentMonthIdx = currentMonth ? currentMonth.sequenceInYear - 1 : -1;
-    const prevMonth = currentMonthIdx > 0 ? fiscalMonths[currentMonthIdx - 1] : null;
 
     /* Snapshot ─────────────────────────────────────── */
     let receivedThisMonth = 0;
@@ -640,13 +648,34 @@ export class FinanceAnalyticsService {
     };
   }
 
+  /**
+   * Resolves the range filter driving by-project / by-client /
+   * pipeline. Returns one of two shapes:
+   *  - `fiscalMonthIds: string[]` for preset scopes — queries then
+   *    filter by fiscal membership, which preserves straddle weeks
+   *    (e.g. a Dec-2026 week physically running 4-10 Jan 2027).
+   *  - `fromDate` / `toDate` for custom or allTime — the raw
+   *    week-overlap semantics stay, so a user-typed narrow window
+   *    doesn't silently balloon into whole fiscal months.
+   *
+   * `last3Months` only looks within the queried year — year-rollover
+   * for Jan/Feb isn't handled here; follow-up if it matters.
+   */
   private resolveRange(
     query: AnalyticsQueryDto,
     today: Date,
     year: number,
-  ): { fromDate: Date | null; toDate: Date | null; label: string } {
+    fiscalMonths: Array<{ id: string; sequenceInYear: number }>,
+    currentMonth: { id: string; sequenceInYear: number } | undefined,
+  ): {
+    fiscalMonthIds: string[] | null;
+    fromDate: Date | null;
+    toDate: Date | null;
+    label: string;
+  } {
     if (query.from || query.to) {
       return {
+        fiscalMonthIds: null,
         fromDate: query.from ? new Date(query.from) : null,
         toDate: query.to ? new Date(query.to) : null,
         label:
@@ -659,21 +688,30 @@ export class FinanceAnalyticsService {
     }
     const scope = query.scope ?? 'thisYear';
     if (scope === 'allTime') {
-      return { fromDate: null, toDate: null, label: 'All time' };
+      return { fiscalMonthIds: null, fromDate: null, toDate: null, label: 'All time' };
     }
     if (scope === 'thisMonth') {
-      const from = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1));
-      const to = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 0));
-      return { fromDate: from, toDate: to, label: 'This month' };
+      return {
+        fiscalMonthIds: currentMonth ? [currentMonth.id] : [],
+        fromDate: null,
+        toDate: null,
+        label: 'This month',
+      };
     }
     if (scope === 'last3Months') {
-      const from = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth() - 2, 1));
-      return { fromDate: from, toDate: today, label: 'Last 3 months' };
+      const curIdx = currentMonth ? currentMonth.sequenceInYear - 1 : -1;
+      const ids: string[] = [];
+      for (let i = Math.max(0, curIdx - 2); i <= curIdx; i++) {
+        const m = fiscalMonths[i];
+        if (m) ids.push(m.id);
+      }
+      return { fiscalMonthIds: ids, fromDate: null, toDate: null, label: 'Last 3 months' };
     }
     // thisYear (default)
     return {
-      fromDate: new Date(Date.UTC(year, 0, 1)),
-      toDate: new Date(Date.UTC(year, 11, 31)),
+      fiscalMonthIds: fiscalMonths.map((m) => m.id),
+      fromDate: null,
+      toDate: null,
       label: `${year}`,
     };
   }
