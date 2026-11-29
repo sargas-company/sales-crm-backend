@@ -169,11 +169,13 @@ export class UpworkPositionService {
     }
   }
 
-  /* Batch upsert used by the create-form which lets the owner enter
+  /* Batch create used by the create-form which lets the owner enter
    * several (keyword, position) rows for the same (date, dev, client)
-   * in one shot. Each row is keyed by the UNIQUE quadruple so a
-   * re-submit updates the existing position rather than 409-ing. */
-  async bulkUpsert(dto: BulkUpworkPositionsDto, actorUserId: string) {
+   * in one shot. Enforces the "one row per (date, dev, client,
+   * keyword)" rule: if ANY row would collide with an existing entry,
+   * aborts with a 409 listing the conflicting keywords so the user
+   * can go and edit those directly instead of silently overwriting. */
+  async bulkCreate(dto: BulkUpworkPositionsDto, actorUserId: string) {
     await this.ensureDeveloper(dto.developerProfileId);
     await this.ensureClient(dto.clientProfileId);
 
@@ -195,25 +197,39 @@ export class UpworkPositionService {
     }
 
     const date = new Date(dto.date);
+
+    /* Collision check — list every keyword that already has a row
+     * for this (date, dev, client). Cheaper than relying on the
+     * UNIQUE constraint to fail one row at a time, and lets us
+     * surface a human-readable list in the error. */
+    const existing = await this.prisma.upworkPosition.findMany({
+      where: {
+        date,
+        developerProfileId: dto.developerProfileId,
+        clientProfileId: dto.clientProfileId,
+        keywordId: { in: keywordIds },
+      },
+      include: { keyword: { select: { text: true } } },
+    });
+    if (existing.length > 0) {
+      const words = existing
+        .map((e) => `"${e.keyword.text}"`)
+        .join(', ');
+      throw new ConflictException(
+        `Already recorded for this date, developer and client: ${words}. Edit those entries instead of re-creating them.`,
+      );
+    }
+
     const result = await this.prisma.$transaction(
       dto.rows.map((row) =>
-        this.prisma.upworkPosition.upsert({
-          where: {
-            date_developerProfileId_clientProfileId_keywordId: {
-              date,
-              developerProfileId: dto.developerProfileId,
-              clientProfileId: dto.clientProfileId,
-              keywordId: row.keywordId,
-            },
-          },
-          create: {
+        this.prisma.upworkPosition.create({
+          data: {
             date,
             developerProfileId: dto.developerProfileId,
             clientProfileId: dto.clientProfileId,
             keywordId: row.keywordId,
             position: row.position,
           },
-          update: { position: row.position },
           include: INCLUDE,
         }),
       ),
@@ -222,7 +238,7 @@ export class UpworkPositionService {
     await this.audit.recordSafe({
       actorUserId,
       domain: 'SETTINGS',
-      action: 'upwork.position.bulk-upsert',
+      action: 'upwork.position.bulk-create',
       targetType: 'UpworkPosition',
       targetId: `${dto.developerProfileId}:${dto.clientProfileId}:${dto.date}`,
       targetLabel: `${result.length} row${result.length === 1 ? '' : 's'}`,

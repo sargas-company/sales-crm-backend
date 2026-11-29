@@ -317,11 +317,11 @@ export class UpworkController {
   @Post('positions/bulk')
   @RequirePermission('upwork:create')
   @HttpCode(HttpStatus.CREATED)
-  bulkUpsertPositions(
+  bulkCreatePositions(
     @Body() dto: BulkUpworkPositionsDto,
     @Req() req: ReqWithUser,
   ) {
-    return this.positions.bulkUpsert(dto, req.user.id);
+    return this.positions.bulkCreate(dto, req.user.id);
   }
 
   @Patch('positions/:id')
