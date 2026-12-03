@@ -93,13 +93,20 @@ export interface AnalyticsMonthlyPnl {
      * guaranteed to land. */
     revenuePipeline: number;
     salaryCost: number;
-    margin: number;
+    /* Both null when the per-month rule hides the pair:
+     * `salaryCost==0` OR both `revenuePipeline==0` and
+     * `revenueReceived==0`. Otherwise margin basis prefers
+     * `revenuePipeline` (incoming) when non-zero, else
+     * `revenueReceived`. */
+    margin: number | null;
     marginPercent: number | null;
     headcount: number;
   }>;
   totals: {
     revenueReceived: number;
     salaryCost: number;
+    /* YTD aggregates sum per-month margin for months whose margin
+     * is non-null; marginPercent is null when no month qualifies. */
     margin: number;
     marginPercent: number | null;
   };
@@ -509,17 +516,20 @@ export class FinanceAnalyticsService {
         monthAgg.get(m.id) ??
         { received: 0, pipeline: 0, booked: 0, entriesReceived: 0 };
       const pnl = pnlAgg.get(m.id) ?? { salaryCost: 0, employeeIds: new Set<string>() };
-      /* Margin accounts for committed revenue, not just cash in
-       * hand: received + booked (in_transit + planned_invoice). A
-       * month with salary already paid but invoices still in transit
-       * no longer reads as a deep-red minus — the booked chip
-       * contributes to the margin basis. The Revenue column itself
-       * still shows cash-received only; only Margin and Margin% use
-       * the expanded basis. */
-      const marginRevenue = revAgg.received + revAgg.booked;
-      const margin = marginRevenue - pnl.salaryCost;
-      const marginPercent =
-        marginRevenue > 0 ? (margin / marginRevenue) * 100 : null;
+      /* Per-month margin rule (2026-12-03):
+       *   salary==0                       -> null, null
+       *   booked>0                        -> base = booked (incoming)
+       *   booked==0 && received>0         -> base = received (cash)
+       *   booked==0 && received==0        -> null, null
+       * `booked` (in_transit + planned_invoice) wins over received
+       * cash when present so the margin reads as a forecast before
+       * the month's payments actually land. */
+      const marginBasis = revAgg.booked > 0 ? revAgg.booked : revAgg.received;
+      const marginAvailable = pnl.salaryCost > 0 && marginBasis > 0;
+      const margin = marginAvailable ? marginBasis - pnl.salaryCost : null;
+      const marginPercent = marginAvailable
+        ? ((marginBasis - pnl.salaryCost) / marginBasis) * 100
+        : null;
       return {
         monthId: m.id,
         label: m.label,
@@ -535,10 +545,22 @@ export class FinanceAnalyticsService {
       };
     });
     const pnlTotalsRevenue = monthlyPnlRows.reduce((s, r) => s + r.revenueReceived, 0);
-    const pnlTotalsPipeline = monthlyPnlRows.reduce((s, r) => s + r.revenuePipeline, 0);
     const pnlTotalsSalary = monthlyPnlRows.reduce((s, r) => s + r.salaryCost, 0);
-    const pnlTotalsMarginBasis = pnlTotalsRevenue + pnlTotalsPipeline;
-    const pnlTotalsMargin = pnlTotalsMarginBasis - pnlTotalsSalary;
+    const marginAvailableMonths = monthlyPnlRows.filter(
+      (r): r is typeof r & { margin: number; marginPercent: number } =>
+        r.margin !== null && r.marginPercent !== null,
+    );
+    const pnlTotalsMargin = marginAvailableMonths.reduce(
+      (s, r) => s + r.margin,
+      0,
+    );
+    /* YTD % uses the sum of per-month bases (booked or received,
+     * whichever wins per the rule) — mirrors how a single month
+     * computes it. Null when no month qualifies. */
+    const pnlTotalsMarginBasis = marginAvailableMonths.reduce(
+      (s, r) => s + (r.revenuePipeline > 0 ? r.revenuePipeline : r.revenueReceived),
+      0,
+    );
     const pnlTotalsMarginPct =
       pnlTotalsMarginBasis > 0
         ? (pnlTotalsMargin / pnlTotalsMarginBasis) * 100
@@ -546,24 +568,19 @@ export class FinanceAnalyticsService {
 
     const yearDistinctEmployeesPaid = new Set<string>();
     for (const p of payroll) yearDistinctEmployeesPaid.add(p.employeeId);
-    const marginMonths = monthlyPnlRows.filter(
-      (r) => r.revenueReceived > 0 || r.revenuePipeline > 0 || r.salaryCost > 0,
-    );
-    const avgMonthlyMargin = marginMonths.length
-      ? marginMonths.reduce((s, r) => s + r.margin, 0) / marginMonths.length
+    const avgMonthlyMargin = marginAvailableMonths.length
+      ? marginAvailableMonths.reduce((s, r) => s + r.margin, 0) /
+        marginAvailableMonths.length
       : 0;
-    const marginPctMonths = marginMonths.filter(
-      (r): r is typeof r & { marginPercent: number } => r.marginPercent !== null,
-    );
-    const avgMonthlyMarginPercent = marginPctMonths.length
-      ? marginPctMonths.reduce((s, r) => s + r.marginPercent, 0) /
-        marginPctMonths.length
+    const avgMonthlyMarginPercent = marginAvailableMonths.length
+      ? marginAvailableMonths.reduce((s, r) => s + r.marginPercent, 0) /
+        marginAvailableMonths.length
       : null;
-    const bestMarginMonth = marginMonths.length
-      ? marginMonths.reduce((a, b) => (b.margin > a.margin ? b : a))
+    const bestMarginMonth = marginAvailableMonths.length
+      ? marginAvailableMonths.reduce((a, b) => (b.margin > a.margin ? b : a))
       : null;
-    const worstMarginMonth = marginMonths.length
-      ? marginMonths.reduce((a, b) => (b.margin < a.margin ? b : a))
+    const worstMarginMonth = marginAvailableMonths.length
+      ? marginAvailableMonths.reduce((a, b) => (b.margin < a.margin ? b : a))
       : null;
 
     const monthTotalsForYear = monthlyRows
