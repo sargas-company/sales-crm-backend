@@ -95,9 +95,8 @@ export interface AnalyticsMonthlyPnl {
     salaryCost: number;
     /* Both null when the per-month rule hides the pair:
      * `salaryCost==0` OR both `revenuePipeline==0` and
-     * `revenueReceived==0`. Otherwise margin basis prefers
-     * `revenuePipeline` (incoming) when non-zero, else
-     * `revenueReceived`. */
+     * `revenueReceived==0`. Otherwise margin basis is
+     * `revenueReceived + revenuePipeline`. */
     margin: number | null;
     marginPercent: number | null;
     headcount: number;
@@ -518,13 +517,12 @@ export class FinanceAnalyticsService {
       const pnl = pnlAgg.get(m.id) ?? { salaryCost: 0, employeeIds: new Set<string>() };
       /* Per-month margin rule (2026-12-03):
        *   salary==0                       -> null, null
-       *   booked>0                        -> base = booked (incoming)
-       *   booked==0 && received>0         -> base = received (cash)
-       *   booked==0 && received==0        -> null, null
-       * `booked` (in_transit + planned_invoice) wins over received
-       * cash when present so the margin reads as a forecast before
-       * the month's payments actually land. */
-      const marginBasis = revAgg.booked > 0 ? revAgg.booked : revAgg.received;
+       *   received==0 && booked==0        -> null, null
+       *   otherwise                       -> base = received + booked
+       * Both received cash AND still-incoming (in_transit +
+       * planned_invoice) contribute to the margin basis — the number
+       * reads as a forecast before the month's payments all land. */
+      const marginBasis = revAgg.received + revAgg.booked;
       const marginAvailable = pnl.salaryCost > 0 && marginBasis > 0;
       const margin = marginAvailable ? marginBasis - pnl.salaryCost : null;
       const marginPercent = marginAvailable
@@ -554,11 +552,11 @@ export class FinanceAnalyticsService {
       (s, r) => s + r.margin,
       0,
     );
-    /* YTD % uses the sum of per-month bases (booked or received,
-     * whichever wins per the rule) — mirrors how a single month
-     * computes it. Null when no month qualifies. */
+    /* YTD % uses the sum of per-month bases (received + booked for
+     * each qualifying month) — mirrors the per-month calc. Null when
+     * no month qualifies. */
     const pnlTotalsMarginBasis = marginAvailableMonths.reduce(
-      (s, r) => s + (r.revenuePipeline > 0 ? r.revenuePipeline : r.revenueReceived),
+      (s, r) => s + r.revenueReceived + r.revenuePipeline,
       0,
     );
     const pnlTotalsMarginPct =
