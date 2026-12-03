@@ -16,9 +16,19 @@ export interface WeeklyPoint {
   directMessages: number;
 }
 
-export interface PositionsWeeklyPoint {
-  weekStart: string;
-  byPhrase: Record<string, number>; // latest-in-week position per phrase
+export interface PositionsDailyRow {
+  date: string; // yyyy-mm-dd
+  clientProfileId: string;
+  phrase: string; // keyword text
+  position: number;
+}
+
+export interface PositionClient {
+  id: string;
+  firstName: string;
+  lastName: string | null;
+  country: string | null;
+  name: string; // "firstName lastName" trimmed
 }
 
 export interface ChangeLogMarker {
@@ -35,8 +45,17 @@ export interface AnalyticsResponse {
     name: string;
   };
   weekly: WeeklyPoint[];
-  positionsWeekly: PositionsWeeklyPoint[];
-  titlePhrases: string[];
+  /* Daily position rows for the "Position per phrase" chart —
+   * sourced from the UpworkPosition entity (not weekly snapshots).
+   * One row per (date, dev, client, keyword). The frontend groups
+   * by `phrase` for the selector and by `clientProfileId` for the
+   * per-client lines. */
+  positionsDaily: PositionsDailyRow[];
+  /* Every client profile appearing in `positionsDaily`. Carries
+   * the display metadata the chart legend needs (country flag). */
+  positionClients: PositionClient[];
+  /* Phrases with at least one position record in the range. */
+  positionPhrases: string[];
   changeLogMarkers: ChangeLogMarker[];
   viewsPerInvite4w: {
     value: number | null;
@@ -68,26 +87,15 @@ export class UpworkAnalyticsService {
         date: { gte: from, lte: to },
       },
       orderBy: { date: 'asc' },
-      include: {
-        positions: {
-          select: {
-            position: true,
-            keyword: { select: { text: true } },
-          },
-        },
-      },
     });
 
     /* Weekly aggregation: Monday-start weeks. views/invites/direct
-     * messages are summed within the week; position is the latest
-     * value in the week per reference. */
+     * messages are summed within the week. Snapshot positions no
+     * longer feed the Position-per-phrase chart — see dailyPositions
+     * below. */
     const weeklyMap = new Map<
       string,
       { views: number; invites: number; directMessages: number }
-    >();
-    const posWeeklyMap = new Map<
-      string,
-      Map<string, { date: Date; position: number }>
     >();
 
     for (const s of snapshots) {
@@ -101,19 +109,6 @@ export class UpworkAnalyticsService {
       w.invites += s.invites;
       w.directMessages += s.directMessages;
       weeklyMap.set(wk, w);
-
-      let posW = posWeeklyMap.get(wk);
-      if (!posW) {
-        posW = new Map();
-        posWeeklyMap.set(wk, posW);
-      }
-      for (const p of s.positions) {
-        const text = p.keyword.text;
-        const prev = posW.get(text);
-        if (!prev || prev.date < s.date) {
-          posW.set(text, { date: s.date, position: p.position });
-        }
-      }
     }
 
     const weeks = Array.from(weeklyMap.keys()).sort();
@@ -121,22 +116,56 @@ export class UpworkAnalyticsService {
       weekStart: wk,
       ...weeklyMap.get(wk)!,
     }));
-    const positionsWeekly: PositionsWeeklyPoint[] = weeks.map((wk) => {
-      const inner = posWeeklyMap.get(wk);
-      const byPhrase: Record<string, number> = {};
-      if (inner) {
-        Array.from(inner.entries()).forEach(([phrase, v]) => {
-          byPhrase[phrase] = v.position;
-        });
-      }
-      return { weekStart: wk, byPhrase };
+
+    /* Daily position rows — sourced from UpworkPosition (NOT
+     * snapshots). One row per (date, dev, client, keyword). The
+     * frontend picks a phrase and draws one line per client.
+     * Aux arrays carry the de-duped client metadata and phrase
+     * list the UI needs for its selector + legend. */
+    const dailyPositions = await this.prisma.upworkPosition.findMany({
+      where: {
+        developerProfileId: profile.id,
+        date: { gte: from, lte: to },
+      },
+      orderBy: { date: 'asc' },
+      include: {
+        clientProfile: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            country: true,
+          },
+        },
+        keyword: { select: { text: true } },
+      },
     });
 
-    /* Distinct phrases seen across all snapshots in the window —
-     * used to label chart series. Sort alphabetically for stable
-     * rendering. */
-    const titlePhrases = Array.from(
-      new Set(snapshots.flatMap((s) => s.positions.map((p) => p.keyword.text))),
+    const positionsDaily: PositionsDailyRow[] = dailyPositions.map((p) => ({
+      date: p.date.toISOString().slice(0, 10),
+      clientProfileId: p.clientProfileId,
+      phrase: p.keyword.text,
+      position: p.position,
+    }));
+
+    const clientMap = new Map<string, PositionClient>();
+    for (const p of dailyPositions) {
+      const c = p.clientProfile;
+      if (clientMap.has(c.id)) continue;
+      clientMap.set(c.id, {
+        id: c.id,
+        firstName: c.firstName,
+        lastName: c.lastName,
+        country: c.country,
+        name: `${c.firstName} ${c.lastName ?? ''}`.trim(),
+      });
+    }
+    const positionClients = Array.from(clientMap.values()).sort((a, b) =>
+      a.name.localeCompare(b.name),
+    );
+
+    const positionPhrases = Array.from(
+      new Set(dailyPositions.map((p) => p.keyword.text)),
     ).sort();
 
     const markerRows = await this.prisma.upworkChangeLog.findMany({
@@ -175,8 +204,9 @@ export class UpworkAnalyticsService {
         name: `${profile.firstName} ${profile.lastName ?? ''}`.trim(),
       },
       weekly,
-      positionsWeekly,
-      titlePhrases,
+      positionsDaily,
+      positionClients,
+      positionPhrases,
       changeLogMarkers,
       viewsPerInvite4w: {
         value: vpiValue,
