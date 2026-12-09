@@ -1339,20 +1339,32 @@ export class JobPostService {
 
     const isBid = dto.proposalType === ProposalType.Bid;
 
-    return this.prisma.proposal.create({
-      data: {
-        title: jobPost.title ?? jobPost.rawText.slice(0, 100),
-        jobUrl: jobPost.jobUrl,
-        vacancy: jobPost.rawText,
-        proposalType: dto.proposalType,
-        source: ProposalSource.telegram,
-        platformId: upwork.id,
-        boosted: isBid ? (dto.boosted ?? false) : false,
-        connects: isBid ? (dto.connects ?? 0) : 0,
-        boostedConnects: isBid && dto.boosted ? (dto.boostedConnects ?? 0) : 0,
-        userId,
-        jobPostId: jobPost.id,
-      },
+    return this.prisma.$transaction(async (tx) => {
+      const proposal = await tx.proposal.create({
+        data: {
+          title: jobPost.title ?? jobPost.rawText.slice(0, 100),
+          jobUrl: jobPost.jobUrl,
+          vacancy: jobPost.rawText,
+          proposalType: dto.proposalType,
+          source: ProposalSource.telegram,
+          platformId: upwork.id,
+          boosted: isBid ? (dto.boosted ?? false) : false,
+          connects: isBid ? (dto.connects ?? 0) : 0,
+          boostedConnects: isBid && dto.boosted ? (dto.boostedConnects ?? 0) : 0,
+          userId,
+          jobPostId: jobPost.id,
+        },
+      });
+
+      await tx.proposalStatusHistory.create({
+        data: {
+          proposalId: proposal.id,
+          status: proposal.status,
+          changedByUserId: userId,
+        },
+      });
+
+      return proposal;
     });
   }
 }

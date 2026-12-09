@@ -37,6 +37,7 @@ const PERMISSION_CATALOGUE: PermissionSeed[] = [
   { module: 'proposals',          action: 'create', key: 'proposals:create',        label: 'Create proposals' },
   { module: 'proposals',          action: 'update', key: 'proposals:update',        label: 'Update proposals' },
   { module: 'proposals',          action: 'delete', key: 'proposals:delete',        label: 'Delete proposals' },
+  { module: 'proposals',          action: 'manage_followup', key: 'proposals:manage_followup', label: 'Turn proposal follow-up tracking on/off' },
   { module: 'platforms',          action: 'view',   key: 'platforms:view',          label: 'View platforms' },
   { module: 'platforms',          action: 'create', key: 'platforms:create',        label: 'Create platforms' },
   { module: 'platforms',          action: 'update', key: 'platforms:update',        label: 'Update platforms' },

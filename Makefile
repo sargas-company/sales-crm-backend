@@ -198,6 +198,13 @@ local-seed-finance-margin:
 	@echo "==> seed-finance-margin-demo (past-month PAID payroll — fills Monthly margin)"
 	npx ts-node scripts/seed-finance-margin-demo.ts
 
+local-seed-proposals:
+	set -e
+	@echo "==> assert local db"
+	npx ts-node scripts/assert-local-db.ts
+	@echo "==> seed-proposals-demo (18 proposals w/ varied states + linked job posts)"
+	APP_ENV=local npx tsx scripts/seed-proposals-demo.ts
+
 local-reset:
 	set -e
 	@echo "==> assert local db"

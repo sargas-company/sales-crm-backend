@@ -69,4 +69,9 @@ export class UpdateProposalDto {
   @IsOptional()
   @IsString()
   vacancy?: string;
+
+  @ApiProperty({ example: 'Waiting for the client to come back from vacation', required: false })
+  @IsOptional()
+  @IsString()
+  comment?: string;
 }

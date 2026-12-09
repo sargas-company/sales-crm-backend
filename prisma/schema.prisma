@@ -38,6 +38,8 @@ model User {
   displayName      String?
 
   proposals       Proposal[]
+  proposalStatusChanges    ProposalStatusHistory[] @relation("ProposalStatusHistoryChangedBy")
+  proposalFollowupsCreated ProposalFollowup[]      @relation("ProposalFollowupCreatedBy")
   accounts        Account[]
   clientCalls     ClientCall[]
   auditLogs       AuditLog[] @relation("AuditLogActor")
@@ -115,6 +117,14 @@ enum ProposalStatus {
   Sent
   Viewed
   Replied
+  // Client or job frozen by Upwork (account suspended, dispute, etc).
+  Suspended
+  // Job was closed by the client.
+  Closed
+  // Terminal — the proposal turned into a paying client.
+  Won
+  // Terminal — the proposal is dead (ghost, decline, other).
+  Lost
 }
 
 enum ProposalType {
@@ -282,9 +292,21 @@ model Proposal {
   platformId      String?
   proposalType    ProposalType
   boosted         Boolean        @default(false)
+  // When false, this proposal is excluded from follow-up tracking:
+  // `needsFollowup` aggregates skip it and any future follow-up
+  // nudges do nothing. Flipped on per proposal by Owner.
+  followupsEnabled Boolean       @default(false)
   connects        Int            @default(0)
   boostedConnects Int            @default(0)
   sentAt          DateTime?
+  // Set when the proposal enters a terminal status
+  // (Suspended / Closed / Won / Lost). Reset to NULL if the owner
+  // reopens by moving back to an active status.
+  closedAt        DateTime?
+  // Free-text comment the owner keeps on the proposal — "what I'm
+  // waiting on", "why I bid", etc. Not shown in Discord, not used
+  // for logic.
+  comment         String?
   coverLetter     String?
   vacancy         String?
   accountId       String?
@@ -299,10 +321,53 @@ model Proposal {
   platform Platform? @relation(fields: [platformId], references: [id])
   lead     Lead?
   jobPost  JobPost?  @relation(fields: [jobPostId], references: [id])
+  statusHistory ProposalStatusHistory[]
+  followups     ProposalFollowup[]
 
   @@index([createdAt])
   @@index([userId])
   @@index([status])
+  @@index([closedAt])
+}
+
+// One row per status transition on a Proposal. Written
+// transactionally by the service whenever the status changes
+// (including the initial Draft row created at conversion time).
+// Used to render the preview timeline and to answer "when did this
+// get a Replied?" without querying external systems.
+model ProposalStatusHistory {
+  id              String         @id @default(uuid())
+  proposalId      String
+  status          ProposalStatus
+  changedAt       DateTime       @default(now())
+  // Nullable because migration-time backfill inserts synthetic rows
+  // without an actor.
+  changedByUserId String?
+  note            String?
+
+  proposal      Proposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  changedByUser User?    @relation("ProposalStatusHistoryChangedBy", fields: [changedByUserId], references: [id])
+
+  @@index([proposalId, changedAt(sort: Desc)])
+}
+
+// A chat-only follow-up recorded against a Proposal. Upwork rules
+// make every follow-up a message in the platform chat, so there is
+// no `kind` field — all follow-ups are the same shape. Note is
+// optional (owner can just record the fact of the poke).
+model ProposalFollowup {
+  id              String   @id @default(uuid())
+  proposalId      String
+  occurredAt      DateTime
+  note            String?
+  createdByUserId String
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  proposal      Proposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  createdByUser User     @relation("ProposalFollowupCreatedBy", fields: [createdByUserId], references: [id])
+
+  @@index([proposalId, occurredAt(sort: Desc)])
 }
 
 // ─── JobPost (Telegram staging) ──────────────────────────────────────────────
