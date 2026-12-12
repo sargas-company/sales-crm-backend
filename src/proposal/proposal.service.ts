@@ -14,6 +14,7 @@ const PROPOSAL_INCLUDE = {
   user: { select: USER_SELECT },
   account: { include: { platform: true } },
   platform: true,
+  lead: { select: { id: true } },
   jobPost: {
     select: {
       id: true,
@@ -375,6 +376,7 @@ export class ProposalService {
           title: dto.title,
           proposalType: dto.proposalType,
           jobUrl: dto.jobUrl,
+          comment: dto.comment,
           platformId: upwork.id,
           source: ProposalSource.manual,
           status: ProposalStatus.Replied,

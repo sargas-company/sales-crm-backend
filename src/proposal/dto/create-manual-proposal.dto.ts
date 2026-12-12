@@ -1,17 +1,25 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsIn, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
+import {
+  IsIn,
+  IsOptional,
+  IsString,
+  MaxLength,
+  MinLength,
+} from 'class-validator';
 
 import { ProposalType } from '@prisma/client';
 
 /**
- * Minimal input for the stand-alone "New proposal" button in the
- * proposals list. Only three fields matter at creation time —
- * everything else (status, connects, boost, dates, comment, cover
- * letter) is edited after the fact on the preview page.
+ * Minimal input for the stand-alone "+ New proposal" button on the
+ * proposals list. The UI immediately redirects the caller to the
+ * preview page in edit mode after creation, so only the fields
+ * required to seed a valid row live here — everything else (status,
+ * comment, cover letter, cover vacancy, account, etc.) is edited on
+ * the preview page.
  *
  * Bids can only be created from a Job Post via the convert flow, so
- * the manual DTO only accepts Invite / DirectMessage. The service
- * layer also enforces this as a defence-in-depth check.
+ * the manual DTO only accepts Invite / DirectMessage (defence-in-depth
+ * check repeated in the service).
  */
 const MANUAL_PROPOSAL_TYPES = [
   ProposalType.Invite,
@@ -37,4 +45,10 @@ export class CreateManualProposalDto {
   @IsString()
   @MaxLength(2048)
   jobUrl?: string;
+
+  @ApiPropertyOptional({ example: 'Owner-only free-text note.' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(8192)
+  comment?: string;
 }

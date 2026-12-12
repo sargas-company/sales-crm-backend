@@ -319,6 +319,7 @@ model Proposal {
   user     User      @relation(fields: [userId], references: [id])
   account  Account?  @relation(fields: [accountId], references: [id])
   platform Platform? @relation(fields: [platformId], references: [id])
+  lead     Lead?
   jobPost  JobPost?  @relation(fields: [jobPostId], references: [id])
   statusHistory ProposalStatusHistory[]
   followups     ProposalFollowup[]
@@ -532,6 +533,10 @@ model AiUsageLedger {
 model Lead {
   id          String           @id @default(uuid())
   number      Int              @unique @default(autoincrement())
+  // Optional manual link to a proposal. Never written automatically —
+  // owner sets it by hand (from the proposal page or via lead edit).
+  // There is no "create lead from proposal" flow any more.
+  proposalId  String?          @unique
   // Optional platform where the lead was sourced (Upwork, LinkedIn,
   // etc.). Independent of Client.platformId — the same person may
   // have a different platform in each table. Platform delete is
@@ -563,6 +568,7 @@ model Lead {
   acceptedAt  DateTime?
   holdAt      DateTime?
 
+  proposal    Proposal?    @relation(fields: [proposalId], references: [id], onDelete: SetNull)
   platform    Platform?    @relation(fields: [platformId], references: [id], onDelete: SetNull)
   clientCalls ClientCall[]
   attachments Attachment[]

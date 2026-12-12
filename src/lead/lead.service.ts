@@ -121,6 +121,7 @@ export class LeadService {
         skip: offset,
         take: limit,
         include: {
+          proposal: { select: { id: true, title: true } },
           platform: { select: { id: true, title: true, slug: true, imageUrl: true } },
         },
       }),
@@ -169,6 +170,7 @@ export class LeadService {
     const lead = await this.prisma.lead.findUnique({
       where: { id },
       include: {
+        proposal: true,
         platform: { select: { id: true, title: true, slug: true, imageUrl: true } },
       },
     });
