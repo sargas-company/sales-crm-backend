@@ -1,8 +1,7 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 
 import { Prisma, ProposalSource, ProposalStatus, ProposalType } from '@prisma/client';
 
-import { LeadService } from '../lead/lead.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateManualProposalDto } from './dto/create-manual-proposal.dto';
 import { CreateProposalDto } from './dto/create-proposal.dto';
@@ -15,7 +14,6 @@ const PROPOSAL_INCLUDE = {
   user: { select: USER_SELECT },
   account: { include: { platform: true } },
   platform: true,
-  lead: { select: { id: true } },
   jobPost: {
     select: {
       id: true,
@@ -58,10 +56,7 @@ const TERMINAL_STATUSES: ReadonlySet<ProposalStatus> = new Set([
 
 @Injectable()
 export class ProposalService {
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly leadService: LeadService,
-  ) {}
+  constructor(private readonly prisma: PrismaService) {}
 
   create(dto: CreateProposalDto, userId: string) {
     const isBid = dto.proposalType === ProposalType.Bid;
@@ -361,8 +356,10 @@ export class ProposalService {
   }
 
   /** Manual, stand-alone "New proposal" flow — not tied to a job
-   *  post. Resolves the Upwork platform, creates the row with
-   *  defaults and writes the initial Draft history entry. */
+   *  post. Bids can only be created via the Job Post path (the DTO
+   *  rejects Bid with `IsIn`); Invite / DirectMessage both start at
+   *  `Replied` (the client already reached out to us, the invite /
+   *  DM IS the reply). */
   async createManual(dto: CreateManualProposalDto, userId: string) {
     const upwork = await this.prisma.platform.findUnique({
       where: { slug: 'upwork' },
@@ -380,6 +377,7 @@ export class ProposalService {
           jobUrl: dto.jobUrl,
           platformId: upwork.id,
           source: ProposalSource.manual,
+          status: ProposalStatus.Replied,
           userId,
         },
         include: PROPOSAL_DETAIL_INCLUDE,
@@ -388,7 +386,7 @@ export class ProposalService {
       await tx.proposalStatusHistory.create({
         data: {
           proposalId: proposal.id,
-          status: proposal.status,
+          status: ProposalStatus.Replied,
           changedByUserId: userId,
         },
       });
@@ -471,9 +469,23 @@ export class ProposalService {
   async setFollowupsEnabled(id: string, enabled: boolean) {
     const existing = await this.prisma.proposal.findUnique({
       where: { id },
-      select: { id: true },
+      select: { id: true, proposalType: true, status: true },
     });
     if (!existing) throw new NotFoundException('Proposal not found');
+
+    /* Bids only get follow-up tracking once the client has replied —
+     * before that there is nothing to follow up on. Invites / DMs are
+     * already at Replied from creation, so they can be toggled any
+     * time. */
+    if (
+      enabled &&
+      existing.proposalType === ProposalType.Bid &&
+      existing.status !== ProposalStatus.Replied
+    ) {
+      throw new BadRequestException(
+        'Follow-ups become available only after the Bid reaches the Replied status',
+      );
+    }
 
     return this.prisma.proposal.update({
       where: { id },
@@ -495,8 +507,6 @@ export class ProposalService {
     const statusChanged = nextStatus !== undefined && nextStatus !== current.status;
     const sentAt =
       statusChanged && nextStatus === ProposalStatus.Sent ? new Date() : undefined;
-    const isBecomingReplied =
-      statusChanged && nextStatus === ProposalStatus.Replied;
 
     let closedAtPatch: { closedAt: Date | null } | undefined;
     if (statusChanged) {
@@ -545,10 +555,6 @@ export class ProposalService {
             changedByUserId: userId,
           },
         });
-      }
-
-      if (isBecomingReplied) {
-        await this.leadService.createFromProposal(id, tx);
       }
 
       return updated;
