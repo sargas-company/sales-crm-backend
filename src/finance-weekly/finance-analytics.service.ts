@@ -45,7 +45,12 @@ export interface AnalyticsSnapshot {
   pipelineThisMonth: number;
   receivedYtd: number;
   prevMonthReceived: number;
-  deltaMoM: number | null; // percent, null when prev is 0
+  prevMonthPipeline: number;
+  /** received + pipeline, kept on the same basis for apples-to-apples MoM. */
+  thisMonthTotal: number;
+  prevMonthTotal: number;
+  /** percent, basis = (received + pipeline) on both sides; null when prev total is 0. */
+  deltaMoM: number | null;
 }
 
 export interface AnalyticsMonthly {
@@ -287,6 +292,7 @@ export class FinanceAnalyticsService {
     let pipelineThisMonth = 0;
     let receivedYtd = 0;
     let prevMonthReceived = 0;
+    let prevMonthPipeline = 0;
 
     for (const e of yearEntries) {
       const amount = toNumber(e.amount);
@@ -295,14 +301,21 @@ export class FinanceAnalyticsService {
         receivedYtd += amount;
         if (currentMonth && mid === currentMonth.id) receivedThisMonth += amount;
         if (prevMonth && mid === prevMonth.id) prevMonthReceived += amount;
-      } else if (currentMonth && mid === currentMonth.id) {
-        pipelineThisMonth += amount;
+      } else {
+        if (currentMonth && mid === currentMonth.id) pipelineThisMonth += amount;
+        if (prevMonth && mid === prevMonth.id) prevMonthPipeline += amount;
       }
     }
 
+    /* Apples-to-apples MoM: use (received + pipeline) on both sides.
+     * Matches the Monthly margin block's basis — pipeline counts as
+     * "money that landed this month" so a cash-light-but-invoiced
+     * current month is not reported as −100%. */
+    const thisMonthTotal = receivedThisMonth + pipelineThisMonth;
+    const prevMonthTotal = prevMonthReceived + prevMonthPipeline;
     const deltaMoM =
-      prevMonthReceived > 0
-        ? ((receivedThisMonth - prevMonthReceived) / prevMonthReceived) * 100
+      prevMonthTotal > 0
+        ? ((thisMonthTotal - prevMonthTotal) / prevMonthTotal) * 100
         : null;
 
     /* Monthly history ─────────────────────────────── */
@@ -605,6 +618,9 @@ export class FinanceAnalyticsService {
         pipelineThisMonth,
         receivedYtd,
         prevMonthReceived,
+        prevMonthPipeline,
+        thisMonthTotal,
+        prevMonthTotal,
         deltaMoM,
       },
       monthly: {
