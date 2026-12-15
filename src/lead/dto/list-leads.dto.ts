@@ -128,4 +128,13 @@ export class ListLeadsDto {
   @IsOptional()
   @IsDateString()
   createdTo?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'When true, return only leads that are not yet linked to any proposal — ' +
+      'fuels the "Link lead" picker on the proposal page.',
+  })
+  @IsOptional()
+  @Transform(({ value }) => value === true || value === 'true' || value === '1')
+  onlyUnlinked?: boolean;
 }

@@ -110,6 +110,7 @@ export class LeadService {
         'email',
         'phone',
       ]) ?? {}),
+      ...(dto.onlyUnlinked ? { proposalId: null } : {}),
     };
 
     const orderBy = this.buildOrderBy(dto.sortBy, dir);

@@ -5,8 +5,10 @@ import {
   IsInt,
   IsOptional,
   IsString,
+  IsUUID,
   Min,
   MinLength,
+  ValidateIf,
 } from 'class-validator';
 
 import { ProposalStatus, ProposalType } from '@prisma/client';
@@ -74,4 +76,17 @@ export class UpdateProposalDto {
   @IsOptional()
   @IsString()
   comment?: string;
+
+  /** UUID = link to that lead; null = unlink any current lead; undefined = untouched. */
+  @ApiProperty({
+    example: 'uuid-of-lead',
+    required: false,
+    nullable: true,
+    description:
+      'Attach / detach the proposal’s linked lead. null unlinks, UUID links, omit to keep.',
+  })
+  @IsOptional()
+  @ValidateIf((_o, v) => v !== null)
+  @IsUUID()
+  leadId?: string | null;
 }

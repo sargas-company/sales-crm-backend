@@ -3,6 +3,7 @@ import {
   IsIn,
   IsOptional,
   IsString,
+  IsUUID,
   MaxLength,
   MinLength,
 } from 'class-validator';
@@ -51,4 +52,13 @@ export class CreateManualProposalDto {
   @IsString()
   @MaxLength(8192)
   comment?: string;
+
+  @ApiPropertyOptional({
+    description:
+      'Optional existing lead to link at creation. The lead becomes the ' +
+      'proposal’s linked lead (overwrites any previous link the lead had).',
+  })
+  @IsOptional()
+  @IsUUID()
+  leadId?: string;
 }

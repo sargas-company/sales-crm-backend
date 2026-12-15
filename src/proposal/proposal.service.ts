@@ -14,7 +14,15 @@ const PROPOSAL_INCLUDE = {
   user: { select: USER_SELECT },
   account: { include: { platform: true } },
   platform: true,
-  lead: { select: { id: true } },
+  lead: {
+    select: {
+      id: true,
+      number: true,
+      firstName: true,
+      lastName: true,
+      companyName: true,
+    },
+  },
   jobPost: {
     select: {
       id: true,
@@ -393,6 +401,25 @@ export class ProposalService {
         },
       });
 
+      if (dto.leadId) {
+        try {
+          await tx.lead.update({
+            where: { id: dto.leadId },
+            data: { proposalId: proposal.id },
+          });
+        } catch (err) {
+          if ((err as { code?: string }).code === 'P2025') {
+            throw new NotFoundException('Lead not found');
+          }
+          throw err;
+        }
+        // Re-fetch so the returned proposal carries the linked lead's details.
+        return tx.proposal.findUniqueOrThrow({
+          where: { id: proposal.id },
+          include: PROPOSAL_DETAIL_INCLUDE,
+        });
+      }
+
       return proposal;
     });
   }
@@ -556,6 +583,39 @@ export class ProposalService {
             status: nextStatus!,
             changedByUserId: userId,
           },
+        });
+      }
+
+      /* Lead link — always unlink first (clears current side-relation),
+       * then link the new lead if provided. Unique FK on Lead.proposalId
+       * guarantees one lead ↔ one proposal; the new lead may already
+       * belong to another proposal, in which case this is a silent
+       * takeover (the FE picker filters unlinked to prevent it). */
+      if (dto.leadId !== undefined) {
+        await tx.lead.updateMany({
+          where: { proposalId: id },
+          data: { proposalId: null },
+        });
+        if (dto.leadId !== null) {
+          try {
+            await tx.lead.update({
+              where: { id: dto.leadId },
+              data: { proposalId: id },
+            });
+          } catch (err) {
+            if ((err as { code?: string }).code === 'P2025') {
+              throw new NotFoundException('Lead not found');
+            }
+            throw err;
+          }
+          return tx.proposal.findUniqueOrThrow({
+            where: { id },
+            include: PROPOSAL_DETAIL_INCLUDE,
+          });
+        }
+        return tx.proposal.findUniqueOrThrow({
+          where: { id },
+          include: PROPOSAL_DETAIL_INCLUDE,
         });
       }
 
