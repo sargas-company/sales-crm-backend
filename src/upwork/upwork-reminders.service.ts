@@ -28,14 +28,22 @@ export class UpworkRemindersService {
     const reminders: UpworkReminder[] = [];
     const rules = UPWORK_REMINDER_RULES_BY_TIER[profile.tier];
 
+    /* Staleness is measured from the actual moment the entry was
+     * logged (`createdAt`), not from the user-picked `date` field.
+     * The `date` field is a journal label the owner can backdate
+     * freely; the reminder clock, however, counts from the real
+     * creation time so "added Mon 22:33 local" becomes stale at
+     * "Wed 22:33 local" — exactly `days * 24h` after the owner
+     * actually touched the section, not at UTC-midnight of the
+     * chosen date. Applies to change-log sections AND snapshots. */
     for (const rule of rules) {
       if (rule.section) {
         const latest = await this.prisma.upworkChangeLog.findFirst({
           where: { profileId, section: rule.section },
-          orderBy: { date: 'desc' },
-          select: { date: true },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
         });
-        if (this.isStale(latest?.date ?? null, rule.days, now)) {
+        if (this.isStale(latest?.createdAt ?? null, rule.days, now)) {
           reminders.push({
             key: rule.key,
             label: rule.label,
@@ -50,10 +58,10 @@ export class UpworkRemindersService {
          * "review the profile" rule. */
         const latest = await this.prisma.upworkChangeLog.findFirst({
           where: { profileId, section: { in: rule.sections } },
-          orderBy: { date: 'desc' },
-          select: { date: true },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
         });
-        if (this.isStale(latest?.date ?? null, rule.days, now)) {
+        if (this.isStale(latest?.createdAt ?? null, rule.days, now)) {
           reminders.push({
             key: rule.key,
             label: rule.label,
@@ -64,10 +72,10 @@ export class UpworkRemindersService {
       } else if (rule.kind === 'snapshot') {
         const latest = await this.prisma.upworkMetricsSnapshot.findFirst({
           where: { profileId },
-          orderBy: { date: 'desc' },
-          select: { date: true },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
         });
-        if (this.isStale(latest?.date ?? null, rule.days, now)) {
+        if (this.isStale(latest?.createdAt ?? null, rule.days, now)) {
           reminders.push({
             key: rule.key,
             label: rule.label,
