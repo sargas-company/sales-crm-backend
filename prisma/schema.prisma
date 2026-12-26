@@ -1125,6 +1125,7 @@ model Project {
   reports       ProjectReport[]
   statusHistory ProjectStatusHistory[]
   weeklyEntries WeeklyEntry[]
+  fiscalMonths  FiscalMonthProject[]
   paymentRules  ProjectPaymentRule[]
   attachments   ProjectAttachment[]
 
@@ -1554,7 +1555,8 @@ model FiscalMonth {
   label          String
   createdAt      DateTime @default(now())
 
-  weeks FiscalWeek[]
+  weeks    FiscalWeek[]
+  projects FiscalMonthProject[]
 
   @@unique([year, sequenceInYear])
   @@index([startDate])
@@ -1574,6 +1576,24 @@ model FiscalWeek {
 
   @@unique([fiscalMonthId, indexInMonth])
   @@index([startDate])
+}
+
+// Which projects are on a fiscal month's payments grid. Removing a
+// project that has payments sets `hiddenAt` instead of deleting: its
+// WeeklyEntry rows stay, but every total skips them until it is added back.
+model FiscalMonthProject {
+  id            String    @id @default(uuid())
+  fiscalMonthId String
+  projectId     String
+  hiddenAt      DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  fiscalMonth FiscalMonth @relation(fields: [fiscalMonthId], references: [id], onDelete: Cascade)
+  project     Project     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([fiscalMonthId, projectId])
+  @@index([projectId])
 }
 
 model WeeklyEntry {

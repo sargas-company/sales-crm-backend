@@ -3,6 +3,7 @@ import { PaymentStatus, Prisma } from '@prisma/client';
 
 import { PrismaService } from '../prisma/prisma.service';
 import { AnalyticsQueryDto } from './dto/analytics-query.dto';
+import { visibleEntriesWhere } from './visible-entries';
 
 // Only these statuses represent money (actual or expected). `no_work` is
 // excluded from every aggregation — it is a scheduling signal, not revenue.
@@ -207,12 +208,15 @@ export class FinanceAnalyticsService {
     // Resolve the range for by-project / by-client / pipeline.
     const range = this.resolveRange(query, today, year, fiscalMonths, currentMonth);
 
+    const visible = await visibleEntriesWhere(this.prisma);
+
     /* Year-wide entries — anchored to the fiscal year, not the
      * calendar year. All fiscal weeks whose `fiscalMonth.year`
      * equals the requested year get included, including straddle
      * weeks that physically land in Jan of next calendar year. */
     const yearEntries = await this.prisma.weeklyEntry.findMany({
       where: {
+        ...visible,
         status: { in: MONEY_STATUSES },
         fiscalWeek: { fiscalMonth: { year } },
         ...(query.projectId ? { projectId: query.projectId } : {}),
@@ -258,6 +262,7 @@ export class FinanceAnalyticsService {
         };
     const rangeEntries = await this.prisma.weeklyEntry.findMany({
       where: {
+        ...visible,
         status: { in: MONEY_STATUSES },
         fiscalWeek: rangeFiscalFilter,
         ...(query.projectId ? { projectId: query.projectId } : {}),

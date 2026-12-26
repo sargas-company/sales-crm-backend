@@ -407,15 +407,19 @@ export class ProjectService {
      * the WeeklyEntry case in particular would otherwise cascade and
      * silently wipe historical payment rows. For every blocker the
      * owner expects to archive instead. */
-    const [reports, weekly, members, rules] = await Promise.all([
+    const [reports, weekly, months, members, rules] = await Promise.all([
       this.prisma.projectReport.count({ where: { projectId: id } }),
       this.prisma.weeklyEntry.count({ where: { projectId: id } }),
+      this.prisma.fiscalMonthProject.count({
+        where: { projectId: id, hiddenAt: null },
+      }),
       this.prisma.projectMember.count({ where: { projectId: id } }),
       this.prisma.projectPaymentRule.count({ where: { projectId: id } }),
     ]);
     const blockers: string[] = [];
     if (reports) blockers.push(`${reports} report${reports === 1 ? '' : 's'}`);
     if (weekly) blockers.push(`${weekly} weekly payment${weekly === 1 ? '' : 's'}`);
+    if (months) blockers.push(`${months} payment month${months === 1 ? '' : 's'}`);
     if (members) blockers.push(`${members} member${members === 1 ? '' : 's'}`);
     if (rules) blockers.push(`${rules} payment rule${rules === 1 ? '' : 's'}`);
     if (blockers.length) {

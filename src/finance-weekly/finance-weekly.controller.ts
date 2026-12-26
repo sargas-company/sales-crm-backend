@@ -6,6 +6,7 @@ import {
   Param,
   ParseIntPipe,
   Patch,
+  Post,
   Query,
   Request,
   UseGuards,
@@ -21,6 +22,7 @@ import { FinanceAnalyticsService } from './finance-analytics.service';
 import { UpsertWeeklyEntryDto } from './dto/upsert-weekly-entry.dto';
 import { ListEntriesQueryDto } from './dto/list-entries.dto';
 import { AnalyticsQueryDto } from './dto/analytics-query.dto';
+import { AddMonthProjectDto } from './dto/add-month-project.dto';
 
 @ApiTags('FinanceWeekly')
 @ApiBearerAuth('jwt')
@@ -64,6 +66,23 @@ export class FinanceWeeklyController {
   @ApiOperation({ summary: 'Flat list of entries for a fiscal month' })
   listFlat(@Param('id') id: string) {
     return this.svc.listFlat(id);
+  }
+
+  @Post('months/:id/projects')
+  @RequirePermission('finances_weekly:edit')
+  @ApiOperation({ summary: 'Add a project to a fiscal month (this month only)' })
+  addProject(@Param('id') id: string, @Body() dto: AddMonthProjectDto) {
+    return this.svc.addProjectToMonth(id, dto.projectId);
+  }
+
+  @Delete('months/:id/projects/:projectId')
+  @RequirePermission('finances_weekly:edit')
+  @ApiOperation({
+    summary:
+      'Remove a project from a fiscal month — its entries are kept and return when it is added back',
+  })
+  removeProject(@Param('id') id: string, @Param('projectId') projectId: string) {
+    return this.svc.removeProjectFromMonth(id, projectId);
   }
 
   @Get('entries')

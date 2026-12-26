@@ -7,6 +7,7 @@ import { Prisma, PaymentStatus, PaymentRuleType } from '@prisma/client';
 
 import { PrismaService } from '../prisma/prisma.service';
 import { UpsertWeeklyEntryDto } from './dto/upsert-weekly-entry.dto';
+import { visibleEntriesWhere } from './visible-entries';
 
 const STATUS_ORDER: PaymentStatus[] = [
   'received',
@@ -105,18 +106,63 @@ export class FinanceWeeklyService {
       }),
     ]);
 
-    /* All projects, including archived — owner needs them in the grid
-     * to backfill payments for inactive engagements. Archived rows
-     * surface with a status tag in the UI. */
-    const projects = await this.prisma.project.findMany({
-      select: {
-        id: true,
-        name: true,
-        status: true,
-        client: { select: { id: true, firstName: true, lastName: true } },
-      },
-      orderBy: { name: 'asc' },
-    });
+    const [catalogue, roster] = await Promise.all([
+      this.prisma.project.findMany({
+        select: {
+          id: true,
+          name: true,
+          status: true,
+          client: {
+            select: { firstName: true, lastName: true, company: true },
+          },
+          crmClient: {
+            select: { firstName: true, lastName: true, company: true },
+          },
+        },
+        orderBy: { name: 'asc' },
+      }),
+      this.prisma.fiscalMonthProject.findMany({
+        where: { fiscalMonthId: month.id },
+        select: { projectId: true, hiddenAt: true },
+      }),
+    ]);
+
+    const hiddenIds = new Set(
+      roster.filter((r) => r.hiddenAt).map((r) => r.projectId),
+    );
+    const allEntries = month.weeks.flatMap((w) => w.entries);
+    const visibleEntries = allEntries.filter(
+      (e) => !hiddenIds.has(e.projectId),
+    );
+    const visibleIds = new Set([
+      ...roster.filter((r) => !r.hiddenAt).map((r) => r.projectId),
+      ...visibleEntries.map((e) => e.projectId),
+    ]);
+    const projects = catalogue.filter((p) => visibleIds.has(p.id));
+
+    /* Everything "Add project" can offer. Archived ones stay pickable so
+     * old invoices can be backfilled, but sink to the bottom. */
+    const availableProjects = catalogue
+      .filter((p) => !visibleIds.has(p.id))
+      .map((p) => {
+        const saved = allEntries.filter(
+          (e) => e.projectId === p.id && INCOME_STATUSES.includes(e.status),
+        );
+        return {
+          id: p.id,
+          name: p.name,
+          status: p.status,
+          clientName: formatClientName(p.crmClient ?? p.client),
+          savedCount: saved.length,
+          savedTotal: saved
+            .reduce((s, e) => s.add(e.amount ?? 0), new Prisma.Decimal(0))
+            .toFixed(2),
+        };
+      })
+      .sort(
+        (a, b) =>
+          Number(a.status === 'archived') - Number(b.status === 'archived'),
+      );
 
     // Weekly entries already loaded via include
     const grid: Record<string, Record<string, EntryCell | null>> = {};
@@ -145,8 +191,7 @@ export class FinanceWeeklyService {
     }
 
     // KPI
-    const allEntries = month.weeks.flatMap((w) => w.entries);
-    const kpi = this.computeKpi(allEntries);
+    const kpi = this.computeKpi(visibleEntries);
 
     // Predictions: use payment rules
     const rules = await this.getEffectiveRulesForProjects(
@@ -154,7 +199,7 @@ export class FinanceWeeklyService {
       month.endDate,
     );
     const predictions = this.computePredictions(
-      allEntries,
+      visibleEntries,
       month.weeks,
       rules,
       month.endDate,
@@ -189,6 +234,7 @@ export class FinanceWeeklyService {
           ? `${p.client.firstName} ${p.client.lastName}`.trim()
           : null,
       })),
+      availableProjects,
       grid,
       kpi,
       predictions,
@@ -197,6 +243,7 @@ export class FinanceWeeklyService {
   }
 
   async listFlat(monthId: string) {
+    const visible = await visibleEntriesWhere(this.prisma, [monthId]);
     const month = await this.prisma.fiscalMonth.findUnique({
       where: { id: monthId },
       include: {
@@ -204,6 +251,7 @@ export class FinanceWeeklyService {
           orderBy: { indexInMonth: 'asc' },
           include: {
             entries: {
+              where: visible,
               include: {
                 project: {
                   select: {
@@ -301,6 +349,7 @@ export class FinanceWeeklyService {
     if (query.to) weekFilter.startDate = { lte: new Date(query.to) };
 
     const where: Prisma.WeeklyEntryWhereInput = {
+      ...(await visibleEntriesWhere(this.prisma)),
       status: { not: 'no_work' },
     };
     if (query.status) where.status = query.status;
@@ -417,6 +466,56 @@ export class FinanceWeeklyService {
     }));
   }
 
+  async addProjectToMonth(fiscalMonthId: string, projectId: string) {
+    await this.assertMonthAndProject(fiscalMonthId, projectId);
+    await this.prisma.fiscalMonthProject.upsert({
+      where: { fiscalMonthId_projectId: { fiscalMonthId, projectId } },
+      create: { fiscalMonthId, projectId },
+      update: { hiddenAt: null },
+    });
+    return { ok: true };
+  }
+
+  /** Never touches WeeklyEntry rows: a project with payments is only
+   *  marked hidden, so adding it back restores them as they were. */
+  async removeProjectFromMonth(fiscalMonthId: string, projectId: string) {
+    await this.assertMonthAndProject(fiscalMonthId, projectId);
+    const entries = await this.prisma.weeklyEntry.count({
+      where: { projectId, fiscalWeek: { fiscalMonthId } },
+    });
+    if (entries > 0) {
+      const hiddenAt = new Date();
+      await this.prisma.fiscalMonthProject.upsert({
+        where: { fiscalMonthId_projectId: { fiscalMonthId, projectId } },
+        create: { fiscalMonthId, projectId, hiddenAt },
+        update: { hiddenAt },
+      });
+    } else {
+      await this.prisma.fiscalMonthProject.deleteMany({
+        where: { fiscalMonthId, projectId },
+      });
+    }
+    return { ok: true };
+  }
+
+  private async assertMonthAndProject(
+    fiscalMonthId: string,
+    projectId: string,
+  ) {
+    const [month, project] = await Promise.all([
+      this.prisma.fiscalMonth.findUnique({
+        where: { id: fiscalMonthId },
+        select: { id: true },
+      }),
+      this.prisma.project.findUnique({
+        where: { id: projectId },
+        select: { id: true },
+      }),
+    ]);
+    if (!month) throw new NotFoundException('Fiscal month not found');
+    if (!project) throw new NotFoundException('Project not found');
+  }
+
   async upsertEntry(dto: UpsertWeeklyEntryDto, userId?: string) {
     const [week, project, existing] = await Promise.all([
       this.prisma.fiscalWeek.findUnique({ where: { id: dto.fiscalWeekId } }),
@@ -472,32 +571,49 @@ export class FinanceWeeklyService {
         ? today
         : (existing?.receivedAt ?? null);
 
-    const entry = await this.prisma.weeklyEntry.upsert({
-      where: {
-        fiscalWeekId_projectId: {
+    const [entry] = await this.prisma.$transaction([
+      this.prisma.weeklyEntry.upsert({
+        where: {
+          fiscalWeekId_projectId: {
+            fiscalWeekId: dto.fiscalWeekId,
+            projectId: dto.projectId,
+          },
+        },
+        update: {
+          status: dto.status,
+          amount,
+          note: dto.note ?? null,
+          invoiceSentAt,
+          receivedAt,
+          updatedById: userId ?? null,
+        },
+        create: {
           fiscalWeekId: dto.fiscalWeekId,
           projectId: dto.projectId,
+          status: dto.status,
+          amount,
+          note: dto.note ?? null,
+          invoiceSentAt,
+          receivedAt,
+          updatedById: userId ?? null,
         },
-      },
-      update: {
-        status: dto.status,
-        amount,
-        note: dto.note ?? null,
-        invoiceSentAt,
-        receivedAt,
-        updatedById: userId ?? null,
-      },
-      create: {
-        fiscalWeekId: dto.fiscalWeekId,
-        projectId: dto.projectId,
-        status: dto.status,
-        amount,
-        note: dto.note ?? null,
-        invoiceSentAt,
-        receivedAt,
-        updatedById: userId ?? null,
-      },
-    });
+      }),
+      /* A stale tab can still save into a project hidden elsewhere;
+       * bring it back rather than store money nobody can see. */
+      this.prisma.fiscalMonthProject.upsert({
+        where: {
+          fiscalMonthId_projectId: {
+            fiscalMonthId: week.fiscalMonthId,
+            projectId: dto.projectId,
+          },
+        },
+        create: {
+          fiscalMonthId: week.fiscalMonthId,
+          projectId: dto.projectId,
+        },
+        update: { hiddenAt: null },
+      }),
+    ]);
 
     return {
       id: entry.id,

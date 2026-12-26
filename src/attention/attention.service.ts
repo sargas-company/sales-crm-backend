@@ -4,6 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { SettingsService } from '../settings/settings.service';
 import { SK } from '../settings/settings-registry';
 import { UpworkRemindersService } from '../upwork/upwork-reminders.service';
+import { visibleEntriesWhere } from '../finance-weekly/visible-entries';
 import {
 	AttentionItem,
 	AttentionResponse,
@@ -234,9 +235,14 @@ export class AttentionService {
 				take: 12,
 				select: { id: true, label: true, endDate: true },
 			});
+			const visible = await visibleEntriesWhere(
+				this.prisma,
+				closedMonths.map((fm) => fm.id),
+			);
 			for (const fm of closedMonths) {
 				const overdue = await this.prisma.weeklyEntry.count({
 					where: {
+						...visible,
 						fiscalWeek: { fiscalMonthId: fm.id },
 						status: {
 							in: [PaymentStatus.in_transit, PaymentStatus.planned_invoice],
