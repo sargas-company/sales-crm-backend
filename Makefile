@@ -3,7 +3,7 @@ SHELL := /bin/bash
 
 .PHONY: help status health preflight build test \
         setup local-up local-down local-logs \
-        local-migrate local-seed local-seed-demo local-seed-upwork local-reset \
+        local-migrate local-seed local-seed-demo local-seed-upwork local-seed-analytics local-reset \
         backup backup-status backup-verify \
         restore-verify restore-scratch \
         prod-bootstrap-preflight prod-preflight prod-migrate prod-build prod-seed-system \
@@ -33,6 +33,7 @@ help:
 	@echo "  make local-seed           LOCAL ONLY — full seed (demo users, business data)."
 	@echo "  make local-seed-demo      LOCAL ONLY — Employees/Projects/Reports demo rows."
 	@echo "  make local-seed-upwork    LOCAL ONLY — Upwork profiles + keywords + snapshots."
+	@echo "  make local-seed-analytics LOCAL ONLY — Sales analytics: 61 days of posts + AI spend."
 	@echo "  make local-seed-finance-margin"
 	@echo "                            LOCAL ONLY — past-month PAID payroll (fills Monthly margin)."
 	@echo "  make local-reset          LOCAL ONLY — DESTRUCTIVE drop+rebuild, typed confirm."
@@ -183,6 +184,15 @@ local-seed-upwork:
 	npx ts-node scripts/assert-local-db.ts
 	@echo "==> seed-upwork-demo (profiles + keywords + snapshots)"
 	APP_ENV=local npx ts-node scripts/seed-upwork-demo.ts
+
+local-seed-analytics:
+	set -e
+	@echo "==> assert local db"
+	npx ts-node scripts/assert-local-db.ts
+	@echo "==> seed-analytics-demo (job posts + ingest events)"
+	npx ts-node scripts/seed-analytics-demo.ts
+	@echo "==> seed-ai-spend-demo (AI usage + Discord alerts)"
+	npx ts-node scripts/seed-ai-spend-demo.ts
 
 local-seed-finance-top-up:
 	set -e

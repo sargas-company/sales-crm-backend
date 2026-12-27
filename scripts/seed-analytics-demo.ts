@@ -13,13 +13,24 @@
  *   – JobPost.chatId = 'demo-overview'
  *   – JobPostIngestEvent.idempotencyKey starts with 'demo-overview:'
  * On rerun the seeder deletes only its own tagged rows before
- * inserting a fresh batch. It never touches any other row.
+ * inserting a fresh batch. It never touches any other row, and it
+ * keeps demo posts that a proposal links to.
+ *
+ * Nothing here can reach the paid AI pipeline: posts are PROCESSED or
+ * SKIPPED and events PROCESSED or FAILED, so neither the inbox drain
+ * nor the analysis queue picks them up. No row is dated in the future.
+ *
+ * Run through `make local-seed-analytics`.
  *
  * Guarded by the same five signals as scripts/assert-local-db.ts to
  * make sure it can only run against the local dev database.
  */
 import 'dotenv/config';
-import { PrismaClient, JobPostStatus, Prisma } from '@prisma/client';
+import { randomUUID } from 'node:crypto';
+
+import { PrismaClient, Prisma } from '@prisma/client';
+
+import { DEFAULT_TIMEZONE, getLocalParts } from '../src/common/time/timezone';
 
 // ─── Local-DB guard ─────────────────────────────────────────────────────────
 
@@ -156,37 +167,59 @@ const MS_MIN = 60_000;
 const MS_HOUR = 60 * MS_MIN;
 const MS_DAY = 24 * MS_HOUR;
 
-/**
- * Distribute a timestamp across the past `maxDaysBack` days, biased
- * toward the recent portion so 7-day filters are dense enough for the
- * KPI confidence heuristic to reach "medium".
- */
-function biasedTimestamp(rng: () => number, now: number, maxDaysBack: number): number {
-  // Two-bucket bias: 60% in the past 10 days, 40% between 10 and maxDaysBack.
-  const inRecent = chance(rng, 0.6);
-  const daysBack = inRecent
-    ? rng() * Math.min(10, maxDaysBack)
-    : 10 + rng() * Math.max(0, maxDaysBack - 10);
-  // Bias hour toward working hours (09:00–19:00 Kyiv, 06:00–16:00 UTC).
-  const workingHour = chance(rng, 0.72);
-  const hour = workingHour ? int(rng, 6, 16) : int(rng, 0, 23);
-  const minute = int(rng, 0, 59);
-  const ts = now - daysBack * MS_DAY;
-  const d = new Date(ts);
-  d.setUTCHours(hour, minute, int(rng, 0, 59), 0);
-  return d.getTime();
+/** Average posts per Kyiv hour on a weekday: quiet nights, a peak while
+ *  the US is at work. */
+const POSTS_PER_HOUR = [
+  2.6, 2.1, 1.6, 1.2, 0.9, 0.8, 1, 1.3, 1.8, 2.4, 3, 3.4, 3.8, 4.4, 5.2, 6.4,
+  7.6, 8.2, 7.8, 6.9, 5.9, 5, 4.2, 3.3,
+] as const;
+const WEEKEND_FACTOR = 0.55;
+/** Two 30-day windows, so the 30-day KPI trend has a previous period. */
+const DAYS_BACK = 61;
+
+function poisson(rng: () => number, mean: number): number {
+  const limit = Math.exp(-mean);
+  let k = 0;
+  for (let p = rng(); p > limit; p *= rng()) k++;
+  return k;
+}
+
+/** Post times from `DAYS_BACK` days ago up to `now`, never later. */
+function postTimes(rng: () => number, now: number): number[] {
+  const times: number[] = [];
+  const firstHour = Math.floor((now - DAYS_BACK * MS_DAY) / MS_HOUR) * MS_HOUR;
+  for (let hourStart = firstHour; hourStart < now; hourStart += MS_HOUR) {
+    const local = getLocalParts(new Date(hourStart), DEFAULT_TIMEZONE);
+    const weekday = new Date(
+      Date.UTC(local.year, local.month - 1, local.day),
+    ).getUTCDay();
+    const isWeekend = weekday === 0 || weekday === 6;
+    // Intake grows slowly, so trends are not flat.
+    const growth = 0.8 + 0.2 * (1 - (now - hourStart) / (DAYS_BACK * MS_DAY));
+    const mean =
+      POSTS_PER_HOUR[local.hour % 24] *
+      (isWeekend ? WEEKEND_FACTOR : 1) *
+      growth;
+    for (let n = poisson(rng, mean); n > 0; n--) {
+      const t = hourStart + Math.floor(rng() * MS_HOUR);
+      if (t < now) times.push(t);
+    }
+  }
+  // One post minutes ago keeps the scanner card on "running".
+  times.push(now - 2 * MS_MIN);
+  return times.sort((x, y) => x - y);
 }
 
 // ─── Score / budget distributions ───────────────────────────────────────────
 
 function pickScore(rng: () => number): number | null {
-  // ~8% ingested-but-not-yet-analyzed rows return null.
-  if (chance(rng, 0.08)) return null;
+  // ~5% of posts were skipped without an analysis and carry no score.
+  if (chance(rng, 0.05)) return null;
   const r = rng();
-  if (r < 0.18) return int(rng, 5, 24); // low
-  if (r < 0.36) return int(rng, 25, 49); // near-miss
-  if (r < 0.66) return int(rng, 50, 74); // qualified
-  if (r < 0.88) return int(rng, 75, 89); // hot
+  if (r < 0.26) return int(rng, 5, 24); // low
+  if (r < 0.54) return int(rng, 25, 49); // near-miss
+  if (r < 0.82) return int(rng, 50, 74); // qualified
+  if (r < 0.95) return int(rng, 75, 89); // hot
   return int(rng, 90, 100); // top hot
 }
 
@@ -236,32 +269,39 @@ function pickDescription(rng: () => number, techs: string[]): string {
 
 // ─── Seeder core ────────────────────────────────────────────────────────────
 
-const JOB_POST_COUNT = 360;
-const INGEST_EVENT_COUNT = 90;
+const INSERT_CHUNK = 500;
 
 async function main() {
   assertLocal();
   const prisma = new PrismaClient();
   await prisma.$connect();
 
-  // 1. Clean up prior demo rows (own marker only).
+  // 1. Clean up prior demo rows (own marker only). A demo post linked to
+  // a proposal stays: deleting it would silently drop that link.
   const deletedJobs = await prisma.jobPost.deleteMany({
-    where: { chatId: DEMO_CHAT_ID },
+    where: { chatId: DEMO_CHAT_ID, proposal: { is: null } },
   });
+  const kept = await prisma.jobPost.aggregate({
+    where: { chatId: DEMO_CHAT_ID },
+    _count: true,
+    _max: { messageId: true },
+  });
+  const firstMessageId = (kept._max.messageId ?? 9999) + 1;
   const deletedEvents = await prisma.jobPostIngestEvent.deleteMany({
     where: { idempotencyKey: { startsWith: DEMO_IK_PREFIX } },
   });
   console.log(
-    `cleanup: JobPost=${deletedJobs.count}, JobPostIngestEvent=${deletedEvents.count}`,
+    `cleanup: JobPost=${deletedJobs.count} (kept ${kept._count} linked to proposals), JobPostIngestEvent=${deletedEvents.count}`,
   );
 
   const now = Date.now();
   const rng = makeRng(0x5a9e_1c17);
 
-  // 2. Insert JobPost rows.
+  // 2. Build one JobPost and its ingest event per post time.
   const jobPosts: Prisma.JobPostCreateManyInput[] = [];
-  for (let i = 0; i < JOB_POST_COUNT; i++) {
-    const createdMs = biasedTimestamp(rng, now, 45);
+  const events: Prisma.JobPostIngestEventCreateManyInput[] = [];
+  postTimes(rng, now).forEach((createdMs, i) => {
+    const id = randomUUID();
     const createdAt = new Date(createdMs);
     const score = pickScore(rng);
     const techs = pickTechs(rng);
@@ -270,14 +310,9 @@ async function main() {
     const { budget, totalSpent, hireRate } = pickBudget(rng);
     const location = pick(rng, COUNTRIES);
     const isAnalyzed = score !== null;
-    const processedAt = isAnalyzed
-      ? new Date(createdMs + int(rng, 30_000, 5 * MS_MIN))
-      : null;
-    const status: JobPostStatus = isAnalyzed
-      ? 'PROCESSED'
-      : chance(rng, 0.4)
-        ? 'PROCESSING'
-        : 'NEW';
+    const processedAt = new Date(
+      Math.min(now, createdMs + int(rng, 30_000, 5 * MS_MIN)),
+    );
     const decision =
       score == null
         ? null
@@ -296,11 +331,12 @@ async function main() {
             : 'low';
 
     jobPosts.push({
+      id,
       chatId: DEMO_CHAT_ID,
-      messageId: 10000 + i,
+      messageId: firstMessageId + i,
       rawText: description,
       rawPayload: { demo: true, source: 'analytics-seed' } as Prisma.InputJsonValue,
-      status,
+      status: isAnalyzed ? 'PROCESSED' : 'SKIPPED',
       decision,
       matchScore: score ?? undefined,
       priority,
@@ -317,62 +353,33 @@ async function main() {
       hireRate: hireRate ?? undefined,
       hSkillsKeywords: techs,
       createdAt,
-      processedAt: processedAt ?? undefined,
+      processedAt,
     });
-  }
-  const jobResult = await prisma.jobPost.createMany({
-    data: jobPosts,
-    skipDuplicates: true,
-  });
-  console.log(`inserted JobPost: ${jobResult.count}`);
 
-  // 3. Insert JobPostIngestEvent rows (Scanner Health source).
-  const events: Prisma.JobPostIngestEventCreateManyInput[] = [];
-  // First a very-recent burst (last hour + today) so scanner-health shows
-  // status='running' and non-zero receivedLastHour / receivedToday.
-  const veryRecent = 8;
-  for (let i = 0; i < veryRecent; i++) {
-    const receivedMs = now - int(rng, 2 * MS_MIN, 55 * MS_MIN);
-    const processedMs = receivedMs + int(rng, 20_000, 3 * MS_MIN);
+    const failed = chance(rng, 0.01);
     events.push({
       source: 'VIBE_WORKER',
-      idempotencyKey: `${DEMO_IK_PREFIX}recent:${i}`,
-      payload: {
-        demo: true,
-        title: pick(rng, TITLES),
-      } as Prisma.InputJsonValue,
-      status: 'RECEIVED',
-      receivedAt: new Date(receivedMs),
-      processedAt: new Date(processedMs),
-      attempts: 1,
+      idempotencyKey: `${DEMO_IK_PREFIX}${i}`,
+      payload: { demo: true, title } as Prisma.InputJsonValue,
+      status: failed ? 'FAILED' : 'PROCESSED',
+      receivedAt: createdAt,
+      processedAt: failed ? undefined : processedAt,
+      error: failed ? 'demo: mapper timeout' : undefined,
+      attempts: failed ? 3 : 1,
+      jobPostId: id,
     });
-  }
-  // Rest spread across the past 30 days.
-  for (let i = 0; i < INGEST_EVENT_COUNT - veryRecent; i++) {
-    const receivedMs = biasedTimestamp(rng, now, 30);
-    const analyzed = chance(rng, 0.7);
-    const errored = !analyzed && chance(rng, 0.18);
-    events.push({
-      source: 'VIBE_WORKER',
-      idempotencyKey: `${DEMO_IK_PREFIX}back:${i}`,
-      payload: {
-        demo: true,
-        title: pick(rng, TITLES),
-      } as Prisma.InputJsonValue,
-      status: 'RECEIVED',
-      receivedAt: new Date(receivedMs),
-      processedAt: analyzed
-        ? new Date(receivedMs + int(rng, 20_000, 4 * MS_MIN))
-        : undefined,
-      error: errored ? 'demo: mapper timeout' : undefined,
-      attempts: analyzed ? 1 : errored ? int(rng, 1, 3) : 0,
-    });
-  }
-  const eventResult = await prisma.jobPostIngestEvent.createMany({
-    data: events,
-    skipDuplicates: true,
   });
-  console.log(`inserted JobPostIngestEvent: ${eventResult.count}`);
+
+  // 3. Insert.
+  for (let i = 0; i < jobPosts.length; i += INSERT_CHUNK) {
+    await prisma.jobPost.createMany({
+      data: jobPosts.slice(i, i + INSERT_CHUNK),
+    });
+    await prisma.jobPostIngestEvent.createMany({
+      data: events.slice(i, i + INSERT_CHUNK),
+    });
+  }
+  console.log(`inserted JobPost + JobPostIngestEvent: ${jobPosts.length}`);
 
   // 4. Sanity summary — counts on the demo rows only.
   const totalJobs = await prisma.jobPost.count({ where: { chatId: DEMO_CHAT_ID } });

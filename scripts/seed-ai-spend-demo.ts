@@ -14,18 +14,18 @@ import { AI_PRICING_VERSION, estimateUsdCost } from '../src/anthropic/pricing';
  *     today's Discord alert attempts (mostly SENT, a few FAILED) so
  *     the ScannerStatusCard's Discord Alerts tile is populated.
  *
- * LOCAL ONLY. Not referenced from the Makefile — invoke directly:
- *   APP_ENV=local npx ts-node scripts/seed-ai-spend-demo.ts
+ * LOCAL ONLY. Run through `make local-seed-analytics`.
  *
- * Idempotent: wipes AiUsageLedger entirely (local), and deletes only
- * the notifications tagged with the demo payload marker before
- * reinserting.
+ * Idempotent: deletes only its own rows before reinserting — ledger
+ * rows whose requestId starts with `demo-`, and notifications tagged
+ * with the demo payload marker. No row is dated in the future.
  */
 
 const GATE_MODEL = 'claude-haiku-5-5';
 const EVAL_MODEL = 'claude-sonnet-5-5';
 const GATE_OP = 'job-eval:gate';
 const EVAL_OP = 'job-eval:evaluate';
+const DEMO_REQUEST_PREFIX = 'demo-';
 
 type Usage = {
   inputTokens: number;
@@ -84,8 +84,12 @@ async function main() {
     Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
   );
 
-  const deleted = await prisma.aiUsageLedger.deleteMany();
-  console.log(`[seed-ai-spend-demo] wiped ${deleted.count} prior ledger rows`);
+  const deleted = await prisma.aiUsageLedger.deleteMany({
+    where: { requestId: { startsWith: DEMO_REQUEST_PREFIX } },
+  });
+  console.log(
+    `[seed-ai-spend-demo] wiped ${deleted.count} prior demo ledger rows`,
+  );
 
   const rows: Array<{
     createdAt: Date;
@@ -111,13 +115,14 @@ async function main() {
     for (let i = 0; i < total; i++) {
       const minuteOfDay = pick(rng, 0, 23 * 60 + 59);
       const createdAt = new Date(dayStart.getTime() + minuteOfDay * 60_000);
+      if (createdAt > now) continue;
 
       const isEval = rng() < 0.4;
       const model = isEval ? EVAL_MODEL : GATE_MODEL;
       const operation = isEval ? EVAL_OP : GATE_OP;
       const usage = isEval ? fabricateEvalUsage(rng) : fabricateGateUsage(rng);
       const latencyMs = isEval ? pick(rng, 1800, 7800) : pick(rng, 350, 1500);
-      const requestId = `demo-${d}-${i}-${Math.floor(rng() * 1e9).toString(36)}`;
+      const requestId = `${DEMO_REQUEST_PREFIX}${d}-${i}-${Math.floor(rng() * 1e9).toString(36)}`;
 
       rows.push({ createdAt, model, operation, usage, latencyMs, requestId });
     }
@@ -188,7 +193,9 @@ async function main() {
   }
 
   let notifWritten = 0;
+  let sentWritten = 0;
   for (const r of notifRows) {
+    if (r.createdAt > now) continue;
     const event = await (prisma as any).notificationEvent.create({
       data: {
         type: 'JOB_POST_MATCH',
@@ -209,10 +216,11 @@ async function main() {
       },
     });
     notifWritten++;
+    if (r.sent) sentWritten++;
   }
 
   console.log(
-    `[seed-ai-spend-demo] NotificationDelivery: inserted ${notifWritten} rows (${todaySentCount} SENT, ${todayFailedCount} FAILED) for today`,
+    `[seed-ai-spend-demo] NotificationDelivery: inserted ${notifWritten} rows (${sentWritten} SENT, ${notifWritten - sentWritten} FAILED) for today`,
   );
 
   await (prisma as any).$disconnect();

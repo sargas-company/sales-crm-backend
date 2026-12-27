@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 
+import { safeTimezone } from '../common/time/timezone';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   AI_PRICING_VERSION,
@@ -28,7 +29,7 @@ export interface AiSpendBreakdownRow {
 }
 
 export interface AiSpendPerDayRow {
-  day: string; // YYYY-MM-DD (UTC)
+  day: string; // YYYY-MM-DD in the requested timezone
   usd: number;
   calls: number;
 }
@@ -87,7 +88,14 @@ export class AiUsageLedgerService {
     }
   }
 
-  async summarise(window: AiSpendWindow): Promise<AiSpendSummary> {
+  async summarise(
+    window: AiSpendWindow,
+    timezone: string,
+  ): Promise<AiSpendSummary> {
+    // en-CA renders YYYY-MM-DD; one formatter serves every row.
+    const localDay = new Intl.DateTimeFormat('en-CA', {
+      timeZone: safeTimezone(timezone),
+    });
     const rows = await this.prisma.aiUsageLedger.findMany({
       where: { createdAt: { gte: window.from, lt: window.to } },
       select: {
@@ -121,7 +129,7 @@ export class AiUsageLedgerService {
 
       bump(perModelMap, r.model, usd);
       bump(perOperationMap, r.operation, usd);
-      const dayKey = r.createdAt.toISOString().slice(0, 10);
+      const dayKey = localDay.format(r.createdAt);
       bump(perDayMap, dayKey, usd);
     }
 

@@ -49,6 +49,11 @@ export class AnalyticsController {
     return this.service.getOpportunityHeatmap(filters, metric ?? 'qualified');
   }
 
+  @Get('country-activity')
+  getCountryActivity(@Query() q: AnalyticsFiltersDto) {
+    return this.service.getCountryActivity(q);
+  }
+
   @Get('recent-high-score-posts')
   getRecentHighScorePosts(@Query() q: RecentPostsQueryDto) {
     const { limit, ...filters } = q;

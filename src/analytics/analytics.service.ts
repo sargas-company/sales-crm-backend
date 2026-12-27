@@ -7,6 +7,12 @@ import {
   ContractTypeFilter,
   SalesDateRangeKey,
 } from './dto/analytics-filters.dto';
+import {
+  AnalyticsWindow,
+  localDatesIn,
+  previousAnalyticsWindow,
+  resolveAnalyticsWindow,
+} from './date-window';
 
 const DEFAULT_TIMEZONE = 'Europe/Kyiv';
 const DEFAULT_DATE_RANGE: SalesDateRangeKey = '7d';
@@ -36,11 +42,6 @@ export interface HeatmapCell {
 
 export interface HeatmapDailyCell extends HeatmapCell {
   date: string;
-}
-
-interface Window {
-  from: Date;
-  to: Date;
 }
 
 const FIXED_BUDGET_BUCKETS = [
@@ -74,13 +75,13 @@ export class AnalyticsService {
 
   async getScannerHealth(period: 'today' | '7d' | '30d' = 'today') {
     const now = new Date();
-    const window = this.resolveWindow(
+    const window = resolveAnalyticsWindow(
       { dateRange: period as SalesDateRangeKey },
       now,
       DEFAULT_TIMEZONE,
     );
     const hourAgo = new Date(now.getTime() - 60 * 60 * 1000);
-    const todayWindow = this.resolveWindow(
+    const todayWindow = resolveAnalyticsWindow(
       { dateRange: 'today' },
       now,
       DEFAULT_TIMEZONE,
@@ -250,8 +251,8 @@ export class AnalyticsService {
   async getSalesOverview(filters: AnalyticsFiltersDto) {
     const now = new Date();
     const timezone = filters.timezone ?? DEFAULT_TIMEZONE;
-    const current = this.resolveWindow(filters, now, timezone);
-    const previous = this.previousWindow(current);
+    const current = resolveAnalyticsWindow(filters, now, timezone);
+    const previous = previousAnalyticsWindow(filters, current, timezone);
     const periodLabel = this.periodLabel(filters);
 
     const whereBase = this.buildWhere(filters);
@@ -354,7 +355,7 @@ export class AnalyticsService {
   ) {
     const now = new Date();
     const timezone = filters.timezone ?? DEFAULT_TIMEZONE;
-    const window = this.resolveWindow(filters, now, timezone);
+    const window = resolveAnalyticsWindow(filters, now, timezone);
     const isDaily = (filters.dateRange ?? DEFAULT_DATE_RANGE) === '30d';
 
     // Weekly heatmap (7 × 24) — always computed.
@@ -565,11 +566,56 @@ export class AnalyticsService {
     };
   }
 
+  // ─── Country activity ──────────────────────────────────────────────────────
+
+  /**
+   * Posts per country and local day. `country` is filled by the ingest
+   * mapper; older rows only have `location` ("City, Country"), so its
+   * last segment is the fallback. Score sums rather than averages are
+   * returned because the client merges spellings of one country.
+   */
+  async getCountryActivity(filters: AnalyticsFiltersDto) {
+    const now = new Date();
+    const timezone = filters.timezone ?? DEFAULT_TIMEZONE;
+    const window = resolveAnalyticsWindow(filters, now, timezone);
+
+    const rows = await this.prisma.$queryRaw<
+      {
+        country: string | null;
+        date: string;
+        total: number;
+        qualified: number;
+        hot: number;
+        scoreSum: number;
+        scored: number;
+      }[]
+    >(
+      Prisma.sql`
+        SELECT
+          COALESCE(
+            NULLIF(TRIM("country"), ''),
+            NULLIF(TRIM(REGEXP_REPLACE("location", '^.*,', '')), '')
+          ) AS "country",
+          TO_CHAR("createdAt" AT TIME ZONE 'UTC' AT TIME ZONE ${timezone}, 'YYYY-MM-DD') AS "date",
+          COUNT(*)::int AS "total",
+          COUNT(*) FILTER (WHERE "matchScore" >= ${QUALIFIED_THRESHOLD})::int AS "qualified",
+          COUNT(*) FILTER (WHERE "matchScore" >= ${HOT_THRESHOLD})::int AS "hot",
+          COALESCE(SUM("matchScore"), 0)::int AS "scoreSum",
+          COUNT("matchScore")::int AS "scored"
+        FROM "JobPost"
+        WHERE ${this.buildWhereSql(filters, window)}
+        GROUP BY 1, 2
+      `,
+    );
+
+    return { timezone, dates: localDatesIn(window, timezone), rows };
+  }
+
   // ─── Recent high-score posts ───────────────────────────────────────────────
 
   async getRecentHighScorePosts(filters: AnalyticsFiltersDto, limit = 6) {
     const now = new Date();
-    const window = this.resolveWindow(
+    const window = resolveAnalyticsWindow(
       filters,
       now,
       filters.timezone ?? DEFAULT_TIMEZONE,
@@ -599,7 +645,7 @@ export class AnalyticsService {
 
   async getJobPostsPage(filters: AnalyticsFiltersDto, page = 1, limit = 20) {
     const now = new Date();
-    const window = this.resolveWindow(
+    const window = resolveAnalyticsWindow(
       filters,
       now,
       filters.timezone ?? DEFAULT_TIMEZONE,
@@ -790,7 +836,7 @@ export class AnalyticsService {
 
   private buildWhereSql(
     filters: AnalyticsFiltersDto,
-    window: Window,
+    window: AnalyticsWindow,
   ): Prisma.Sql {
     const parts: Prisma.Sql[] = [
       Prisma.sql`"createdAt" >= ${window.from} AND "createdAt" < ${window.to}`,
@@ -812,50 +858,6 @@ export class AnalyticsService {
     return Prisma.join(parts, ' AND ');
   }
 
-  // ─── Time window resolution ────────────────────────────────────────────────
-
-  private resolveWindow(
-    filters: AnalyticsFiltersDto,
-    now: Date,
-    timezone: string,
-  ): Window {
-    const range = filters.dateRange ?? DEFAULT_DATE_RANGE;
-    if (range === 'custom' && filters.customFrom && filters.customTo) {
-      return {
-        from: new Date(filters.customFrom),
-        to: new Date(filters.customTo),
-      };
-    }
-    if (range === 'today') {
-      const from = this.startOfLocalDay(now, timezone);
-      const to = new Date(from.getTime() + 24 * 60 * 60 * 1000);
-      return { from, to };
-    }
-    if (range === '7d') {
-      const to = new Date(now.getTime());
-      const from = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
-      return { from, to };
-    }
-    if (range === '30d') {
-      const to = new Date(now.getTime());
-      const from = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
-      return { from, to };
-    }
-    // Fallback → 7d
-    return {
-      from: new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000),
-      to: new Date(now.getTime()),
-    };
-  }
-
-  private previousWindow(w: Window): Window {
-    const durationMs = w.to.getTime() - w.from.getTime();
-    return {
-      from: new Date(w.from.getTime() - durationMs),
-      to: new Date(w.from.getTime()),
-    };
-  }
-
   private periodLabel(filters: AnalyticsFiltersDto): string {
     switch (filters.dateRange ?? DEFAULT_DATE_RANGE) {
       case 'today':
@@ -867,46 +869,6 @@ export class AnalyticsService {
       case 'custom':
         return 'Custom period';
     }
-  }
-
-  private startOfLocalDay(now: Date, timezone: string): Date {
-    const fmt = new Intl.DateTimeFormat('en-CA', {
-      timeZone: timezone,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    });
-    const [y, m, d] = fmt.format(now).split('-').map((s) => Number(s));
-    // Construct UTC-midnight for the local calendar date, then shift back
-    // by the offset the timezone had at that instant.
-    const utcMidnight = new Date(Date.UTC(y, m - 1, d, 0, 0, 0));
-    const offsetMin = this.tzOffsetMinutes(utcMidnight, timezone);
-    return new Date(utcMidnight.getTime() - offsetMin * 60 * 1000);
-  }
-
-  private tzOffsetMinutes(date: Date, timezone: string): number {
-    const fmt = new Intl.DateTimeFormat('en-US', {
-      timeZone: timezone,
-      hour12: false,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-    });
-    const parts = Object.fromEntries(
-      fmt.formatToParts(date).map((p) => [p.type, p.value]),
-    );
-    const asUtc = Date.UTC(
-      Number(parts.year),
-      Number(parts.month) - 1,
-      Number(parts.day),
-      Number(parts.hour),
-      Number(parts.minute),
-      Number(parts.second),
-    );
-    return (asUtc - date.getTime()) / 60000;
   }
 
   private pgDowToMondayIdx(dow: number): number {
